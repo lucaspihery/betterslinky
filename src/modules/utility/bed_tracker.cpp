@@ -1,0 +1,551 @@
+#include "modules/utility/bed_tracker.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <glad/glad.h>
+
+#include "config/settings.hpp"
+#include "gui/widgets.hpp"
+#include "minecraft/game_helpers.hpp"
+#include "util/math.hpp"
+#include "util/time.hpp"
+
+namespace slinky::modules {
+
+namespace {
+
+constexpr int kBedBlockId = 26;
+constexpr int kScanRadius = 25;
+constexpr double kScanDelaySeconds = 3.0; // Between the spawn position packet and the bed search.
+constexpr int kEnderPearlEntityType = 14;
+constexpr int kEnderPearlItemId = 368;
+
+// UTF-16 server messages announcing the start of a BedWars game (§ = formatting code prefix).
+constexpr const char16_t* kGameStartMessages[] = {
+    u"§e§lProtect your bed and destroy the enemy bed",
+    u"§e§lDestroy the enemy bed and then eliminate them",
+};
+
+// CoralMC only counts down: the last tick comes just before the teleport to the islands. Compared
+// without formatting codes, and only at the start of a line so that players cannot trigger it.
+constexpr const char16_t* kCoralGameStartMessage = u"La partie commence dans 1 seconde";
+
+std::u16string strip_formatting(const std::u16string& text) {
+    std::u16string plain;
+    plain.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == u'§') {
+            ++i; // Skip the code character too.
+        } else {
+            plain.push_back(text[i]);
+        }
+    }
+    return plain;
+}
+
+#define SEC "\xC2\xA7"
+
+constexpr const char* kMacroCommands[] = {"/lobby", "/hub", "/l", "/rejoin"};
+constexpr const char* kHudCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+
+config::BoolSetting s_alerts{{}, "Alerts", true, true, {}};
+config::FloatSetting s_alert_range{{}, "Range", "%.0f blocks", 1.0f, 0.0f, 8.0f, 128.0f, 48.0f, 48.0f};
+config::BoolSetting s_alert_pearl{{}, "On ender pearl", true, true, {}};
+config::BoolSetting s_sound{{}, "Sound", true, true, {}};
+config::FloatSetting s_alert_frequency{{}, "Frequency", "%.0f s", 1.0f, 0.0f, 1.0f, 30.0f, 5.0f, 5.0f};
+config::BoolSetting s_macro{{}, "Run command", false, false, {}};
+config::FloatSetting s_macro_range{{}, "Command range", "%.0f blocks", 1.0f, 0.0f, 8.0f, 128.0f, 24.0f, 24.0f};
+config::BoolSetting s_macro_pearl{{}, "Command on ender pearl", false, false, {}};
+config::ModeSetting s_macro_command{{}, "Command", 4, 0, kMacroCommands, 0, 0, false, {}};
+config::FloatSetting s_macro_delay{{}, "Command delay", "%.0f s", 1.0f, 0.0f, 1.0f, 10.0f, 1.0f, 1.0f};
+config::BoolSetting s_hud{{}, "Show HUD", true, true, {}};
+config::ModeSetting s_hud_corner{{}, "Position", 4, 0, kHudCorners, 0, 0, false, {}};
+config::FloatSetting s_hud_scale{{}, "Scale", "%.2fx", 0.05f, 0.0f, 0.5f, 1.5f, 1.0f, 1.0f};
+
+// Written on the Netty thread, consumed on the game thread.
+std::atomic<bool> s_reset_requested{false};
+std::atomic<bool> s_waiting_for_spawn{false};
+std::atomic<double> s_scan_at{0.0};
+
+// Netty thread only: the IChatComponent field of each packet class seen so far (nullptr = none).
+struct PacketClassInfo {
+    jclass cls = nullptr;
+    jfieldID chat_field = nullptr;
+};
+std::vector<PacketClassInfo> s_packet_classes;
+
+// Game thread state.
+jobject s_world = nullptr; // GlobalRef
+bool s_has_bed = false;
+minecraft::Vec3i s_bed{};
+int s_distance = 0;
+double s_last_macro = 0.0;
+std::unordered_map<std::string, double> s_alert_times;
+std::unordered_set<int> s_seen_pearls;
+std::unordered_set<std::string> s_team_players;
+
+std::string to_utf8(JNIEnv* env, jstring text) {
+    if (text == nullptr) {
+        return {};
+    }
+    const char* chars = env->GetStringUTFChars(text, nullptr);
+    if (chars == nullptr) {
+        return {};
+    }
+    std::string result = chars;
+    env->ReleaseStringUTFChars(text, chars);
+    return result;
+}
+
+// Finds the IChatComponent instance field of `cls` through reflection, so that no obfuscated
+// chat packet name is needed.
+jfieldID find_chat_field(events::JniContext* jni, jclass cls) noexcept {
+    JNIEnv* env = jni->env;
+    if (env->PushLocalFrame(64) != 0) {
+        return nullptr;
+    }
+    jfieldID result = nullptr;
+    jclass class_cls = env->FindClass("java/lang/Class");
+    jclass field_cls = env->FindClass("java/lang/reflect/Field");
+    if (class_cls != nullptr && field_cls != nullptr) {
+        jmethodID get_fields =
+            env->GetMethodID(class_cls, "getDeclaredFields", "()[Ljava/lang/reflect/Field;");
+        jmethodID get_type = env->GetMethodID(field_cls, "getType", "()Ljava/lang/Class;");
+        jmethodID get_modifiers = env->GetMethodID(field_cls, "getModifiers", "()I");
+        auto fields = static_cast<jobjectArray>(env->CallObjectMethod(cls, get_fields));
+        const jsize count = (fields != nullptr) ? env->GetArrayLength(fields) : 0;
+        for (jsize i = 0; i < count && result == nullptr; ++i) {
+            jobject field = env->GetObjectArrayElement(fields, i);
+            constexpr jint kStatic = 0x8;
+            if ((env->CallIntMethod(field, get_modifiers) & kStatic) == 0) {
+                jobject type = env->CallObjectMethod(field, get_type);
+                if (env->IsSameObject(type, jni->mappings->cls_ichat_component) != JNI_FALSE) {
+                    result = env->FromReflectedField(field);
+                }
+                env->DeleteLocalRef(type);
+            }
+            env->DeleteLocalRef(field);
+        }
+    }
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        result = nullptr;
+    }
+    env->PopLocalFrame(nullptr);
+    return result;
+}
+
+bool is_game_start_packet(events::JniContext* jni, jobject packet) {
+    JNIEnv* env = jni->env;
+    jclass cls = env->GetObjectClass(packet);
+    const PacketClassInfo* info = nullptr;
+    for (const PacketClassInfo& entry : s_packet_classes) {
+        if (env->IsSameObject(entry.cls, cls) != JNI_FALSE) {
+            info = &entry;
+            break;
+        }
+    }
+    if (info == nullptr) {
+        PacketClassInfo entry;
+        entry.chat_field = find_chat_field(jni, cls);
+        entry.cls = static_cast<jclass>(env->NewGlobalRef(cls));
+        s_packet_classes.push_back(entry);
+        info = &s_packet_classes.back();
+    }
+    env->DeleteLocalRef(cls);
+    if (info->chat_field == nullptr) {
+        return false;
+    }
+
+    bool found = false;
+    jobject component = env->GetObjectField(packet, info->chat_field);
+    if (component != nullptr) {
+        jstring text = minecraft::chat_component_get_formatted_text(jni, component);
+        if (text != nullptr) {
+            const jsize length = env->GetStringLength(text);
+            std::u16string buffer(static_cast<size_t>(length), u'\0');
+            env->GetStringRegion(text, 0, length, reinterpret_cast<jchar*>(buffer.data()));
+            for (const char16_t* marker : kGameStartMessages) {
+                found = found || buffer.find(marker) != std::u16string::npos;
+            }
+            found = found || strip_formatting(buffer).rfind(kCoralGameStartMessage, 0) == 0;
+            env->DeleteLocalRef(text);
+        }
+        env->DeleteLocalRef(component);
+    }
+    return found;
+}
+
+void on_incoming_packet(void* raw_event) noexcept {
+    auto* ev = static_cast<events::NettyPacketEvent*>(raw_event);
+    if (ev->elapsed_ms != 0 || ev->packet == nullptr) {
+        return;
+    }
+    if (minecraft::as_packet_s08_player_pos_look(ev->jni, ev->packet) != nullptr) {
+        if (s_waiting_for_spawn.exchange(false)) {
+            s_scan_at.store(time::now_seconds() + kScanDelaySeconds);
+        }
+        return;
+    }
+    if (is_game_start_packet(ev->jni, ev->packet)) {
+        s_reset_requested.store(true);
+        s_waiting_for_spawn.store(true);
+    }
+}
+
+void reset_game_state() {
+    s_has_bed = false;
+    s_alert_times.clear();
+    s_seen_pearls.clear();
+    s_team_players.clear();
+}
+
+void alert(events::JniContext* jni, const std::string& message) noexcept {
+    minecraft::print_client_chat(jni, "%s", (SEC "b[Bed Tracker] " + message).c_str());
+}
+
+void send_chat_command(events::GameContext* ctx, const char* command) noexcept {
+    events::JniContext* jni = ctx->jni;
+    JNIEnv* env = jni->env;
+    jmethodID init = env->GetMethodID(
+        jni->mappings->cls_c01_packet_chat_message, "<init>", "(Ljava/lang/String;)V");
+    if (init == nullptr) {
+        env->ExceptionClear();
+        return;
+    }
+    jobject net_handler = minecraft::mc_get_net_handler(jni, ctx->minecraft);
+    if (net_handler == nullptr) {
+        return;
+    }
+    jobject net_manager = minecraft::net_handler_get_network_manager(jni, net_handler);
+    jstring text = env->NewStringUTF(command);
+    jobject packet = env->NewObject(jni->mappings->cls_c01_packet_chat_message, init, text);
+    if (net_manager != nullptr && packet != nullptr) {
+        minecraft::network_manager_send_packet_no_event(jni, net_manager, packet);
+    }
+}
+
+void scan_for_bed(events::GameContext* ctx) noexcept {
+    const math::AABB box = minecraft::aabb_to_aabb(
+        ctx->jni, minecraft::entity_get_bounding_box(ctx->jni, ctx->local_player));
+    const minecraft::Vec3i center{
+        static_cast<int32_t>(std::floor((box.min.x + box.max.x) * 0.5)),
+        static_cast<int32_t>(std::floor(box.min.y + 1.62)),
+        static_cast<int32_t>(std::floor((box.min.z + box.max.z) * 0.5)),
+    };
+    minecraft::Vec3i bed{};
+    if (!find_nearest_bed(ctx, center, kScanRadius, &bed)) {
+        alert(ctx->jni, SEC "cGame started, but no bed was found nearby");
+        return;
+    }
+    s_bed = bed;
+    s_has_bed = true;
+    char message[128];
+    std::snprintf(message, sizeof(message), SEC "fWhitelisted your bed at (%d, %d, %d)", bed.x, bed.y, bed.z);
+    alert(ctx->jni, message);
+}
+
+// A different world forgets the bed (and a pending spawn packet).
+void sync_world(events::GameContext* ctx) noexcept {
+    JNIEnv* env = ctx->jni->env;
+    if (s_world != nullptr && env->IsSameObject(s_world, ctx->world) != JNI_FALSE) {
+        return;
+    }
+    if (s_world != nullptr) {
+        env->DeleteGlobalRef(s_world);
+        s_waiting_for_spawn.store(false);
+        s_scan_at.store(0.0);
+        reset_game_state();
+    }
+    s_world = env->NewGlobalRef(ctx->world);
+}
+
+void on_post_living_update(void* raw_event) noexcept {
+    events::GameContext* ctx = static_cast<events::ContextEvent*>(raw_event)->ctx;
+    if (ctx->local_player == nullptr || ctx->world == nullptr) {
+        return;
+    }
+    events::JniContext* jni = ctx->jni;
+    JNIEnv* env = jni->env;
+
+    sync_world(ctx);
+    if (s_reset_requested.exchange(false)) {
+        reset_game_state();
+    }
+    const double now = time::now_seconds();
+    const double scan_at = s_scan_at.load();
+    if (scan_at != 0.0 && now >= scan_at) {
+        s_scan_at.store(0.0);
+        scan_for_bed(ctx);
+    }
+    if (!s_has_bed) {
+        return;
+    }
+
+    const math::Vec3d own_pos = minecraft::entity_get_position(jni, ctx->local_player);
+    const double own_dx = own_pos.x - s_bed.x;
+    const double own_dz = own_pos.z - s_bed.z;
+    s_distance = static_cast<int>(std::sqrt(own_dx * own_dx + own_dz * own_dz)) + 1;
+    const math::Vec3d bed_center = math::make_vec3(s_bed.x + 0.5, s_bed.y + 0.5, s_bed.z + 0.5);
+
+    bool play_sound = false;
+    bool run_macro = false;
+    const double alert_delay = s_alert_frequency.value;
+    const bool macro_ready = now - s_last_macro >= s_macro_delay.value;
+
+    jobject entities = minecraft::world_get_loaded_entity_list(jni, ctx->world);
+    const int32_t entity_count = minecraft::java_list_size(jni, entities);
+    for (int32_t i = 0; i < entity_count; ++i) {
+        jobject entity = minecraft::java_list_get(jni, entities, i);
+        if (minecraft::entity_get_type_id(jni, entity) == kEnderPearlEntityType &&
+            s_seen_pearls.insert(minecraft::entity_get_id(jni, entity)).second) {
+            if (s_alert_pearl.value) {
+                alert(jni, SEC "fDetected " SEC "5Ender Pearl");
+                play_sound = true;
+            }
+            run_macro = run_macro || (s_macro_pearl.value && macro_ready);
+        }
+        env->DeleteLocalRef(entity);
+    }
+
+    const uint16_t own_color = minecraft::entity_get_team_color_code(jni, ctx->local_player);
+    jobject players = minecraft::world_get_player_entities(jni, ctx->world);
+    const int32_t player_count = minecraft::java_list_size(jni, players);
+    for (int32_t i = 0; i < player_count; ++i) {
+        if (env->PushLocalFrame(32) != 0) {
+            break;
+        }
+        jobject other = minecraft::java_list_get(jni, players, i);
+        if (env->IsSameObject(other, ctx->local_player) == JNI_FALSE &&
+            !minecraft::player_has_tag_flags(jni, other, minecraft::kPlayerTagExcludedMask)) {
+            const std::string name = to_utf8(env, minecraft::entity_get_name(jni, other));
+            if (s_team_players.count(name) == 0 &&
+                minecraft::entity_get_team_color_code(jni, other) == own_color) {
+                s_team_players.insert(name);
+            }
+            if (s_team_players.count(name) == 0) {
+                const double distance =
+                    std::sqrt(math::vec3_dist_sq(minecraft::entity_get_position(jni, other), bed_center));
+                jobject held = minecraft::player_get_held_item(jni, other);
+                const bool holds_pearl =
+                    held != nullptr && minecraft::item_get_id(jni, held) == kEnderPearlItemId;
+
+                const bool near_bed = s_alerts.value && distance < s_alert_range.value;
+                const bool pearl = s_alert_pearl.value && holds_pearl;
+                const auto last = s_alert_times.find(name);
+                if ((near_bed || pearl) && (last == s_alert_times.end() || now - last->second >= alert_delay)) {
+                    s_alert_times[name] = now;
+                    jobject component = minecraft::entity_get_display_name(jni, other);
+                    std::string display = component != nullptr
+                        ? to_utf8(env, minecraft::chat_component_get_formatted_text(jni, component))
+                        : name;
+                    if (near_bed) {
+                        alert(jni, display + SEC "r " SEC "fis " +
+                                       std::to_string(static_cast<int>(distance) + 1) + " blocks away from your bed");
+                    } else {
+                        alert(jni, display + SEC "r " SEC "fhas " SEC "5Ender Pearl");
+                    }
+                    play_sound = true;
+                }
+                if (macro_ready && ((s_macro.value && distance < s_macro_range.value) ||
+                                    (s_macro_pearl.value && holds_pearl))) {
+                    run_macro = true;
+                }
+            }
+        }
+        env->PopLocalFrame(nullptr);
+    }
+
+    if (play_sound && s_sound.value) {
+        MessageBeep(MB_ICONASTERISK);
+    }
+    if (run_macro) {
+        s_last_macro = now;
+        const char* command = kMacroCommands[std::clamp(s_macro_command.value, 0, 3)];
+        alert(jni, std::string(SEC "fRunning " SEC "6") + command);
+        send_chat_command(ctx, command);
+    }
+}
+
+// "Bed: true | Distance: N" in a screen corner, drawn with the game's font.
+void on_render_world_2d(void* raw_event) noexcept {
+    const auto* ev = static_cast<const events::RenderWorld2DProjEvent*>(raw_event);
+    events::GameContext* ctx = ev->ctx;
+    if (!s_hud.value || !ctx->in_game_focus) {
+        return;
+    }
+    events::JniContext* jni = ctx->jni;
+    jobject render_manager = minecraft::mc_get_render_manager(jni, ctx->minecraft);
+    jobject font_renderer = minecraft::render_manager_get_font_renderer(jni, render_manager);
+    if (font_renderer == nullptr) {
+        return;
+    }
+
+    char text[96];
+    if (s_has_bed) {
+        const char* color = (s_distance <= 107) ? SEC "a" : (s_distance <= 121 ? SEC "e" : SEC "c");
+        std::snprintf(text, sizeof(text), SEC "fBed: " SEC "atrue " SEC "7| " SEC "fDistance: %s%d", color,
+                      s_distance);
+    } else {
+        std::snprintf(text, sizeof(text), SEC "fBed: " SEC "cfalse");
+    }
+    jstring label = jni->env->NewStringUTF(text);
+    if (label == nullptr) {
+        return;
+    }
+
+    const float gui_scale = std::max(2.0f, std::floor(ev->viewport_size.y / 360.0f));
+    const float scale = s_hud_scale.value * gui_scale;
+    const float width = static_cast<float>(minecraft::font_renderer_get_string_width(jni, font_renderer, label)) * scale;
+    const float margin = 3.0f * gui_scale;
+    const bool right = (s_hud_corner.value & 1) != 0;
+    const bool bottom = s_hud_corner.value >= 2;
+    const float x = right ? ev->viewport_size.x - margin - width : margin;
+    const float y = bottom ? ev->viewport_size.y - margin - 9.0f * scale : margin;
+
+    glPushMatrix();
+    glTranslatef(x, y, 0.0f);
+    glScalef(scale, scale, 1.0f);
+    if (ev->is_hand_pass) {
+        minecraft::gl_state_enable_texture_2d(jni);
+        minecraft::gl_state_color(jni, 1.0f, 1.0f, 1.0f, 1.0f);
+    } else {
+        glEnable(GL_TEXTURE_2D);
+    }
+    minecraft::font_renderer_draw_string(jni, font_renderer, label, 0.0f, 0.0f, -1, true);
+    if (ev->is_hand_pass) {
+        minecraft::gl_state_disable_texture_2d(jni);
+    } else {
+        glDisable(GL_TEXTURE_2D);
+    }
+    glPopMatrix();
+    jni->env->DeleteLocalRef(label);
+}
+
+// Disabling forgets everything, the bed included.
+void on_module_state_changed(void* raw_event) noexcept {
+    const auto* ev = static_cast<const events::ModuleStateChangedEvent*>(raw_event);
+    if (ev->module != get_bed_tracker_module()) {
+        return;
+    }
+    s_reset_requested.store(false);
+    s_waiting_for_spawn.store(false);
+    s_scan_at.store(0.0);
+    reset_game_state();
+    if (s_world != nullptr && ev->ctx != nullptr && ev->ctx->jni != nullptr) {
+        ev->ctx->jni->env->DeleteGlobalRef(s_world);
+        s_world = nullptr;
+    }
+}
+
+void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
+    gui::widgets::render_section_header(gui, renderer, "Alerts");
+    s_alerts.render(gui, renderer);
+    s_alert_range.render(gui, renderer);
+    s_alert_pearl.render(gui, renderer);
+    s_alert_frequency.render(gui, renderer);
+    s_sound.render(gui, renderer);
+    gui::widgets::render_section_header(gui, renderer, "Command");
+    s_macro.render(gui, renderer);
+    s_macro_range.render(gui, renderer);
+    s_macro_pearl.render(gui, renderer);
+    s_macro_command.render(gui, renderer);
+    s_macro_delay.render(gui, renderer);
+    gui::widgets::render_section_header(gui, renderer, "HUD");
+    s_hud.render(gui, renderer);
+    s_hud_corner.render(gui, renderer);
+    s_hud_scale.render(gui, renderer);
+}
+
+void visit_config(config::ConfigArchive* ar) noexcept {
+    s_alerts.visit(ar, "alerts");
+    s_alert_range.visit(ar, "alert_range");
+    s_alert_pearl.visit(ar, "alert_on_pearl");
+    s_alert_frequency.visit(ar, "alert_frequency");
+    s_sound.visit(ar, "sound");
+    s_macro.visit(ar, "macro");
+    s_macro_range.visit(ar, "macro_range");
+    s_macro_pearl.visit(ar, "macro_on_pearl");
+    s_macro_command.visit(ar, "macro_command");
+    s_macro_delay.visit(ar, "macro_delay");
+    s_hud.visit(ar, "hud");
+    s_hud_corner.visit(ar, "hud_corner");
+    s_hud_scale.visit(ar, "hud_scale");
+}
+
+events::Module create_module() noexcept {
+    events::Module mod{};
+    mod.name = "Bed Tracker";
+    mod.description = "Warns you about enemies near your bed.";
+    mod.category = events::ModuleCategory::Utility;
+    mod.events[events::kEventIncomingPacket] = {&on_incoming_packet, 500, 0};
+    mod.events[events::kEventModuleStateChanged] = {&on_module_state_changed, 0, 0};
+    mod.events[events::kEventPostLivingUpdate] = {&on_post_living_update, 0, 0};
+    mod.events[events::kEventRenderWorld2DProj] = {&on_render_world_2d, -300, 0};
+    mod.render_settings = &render_settings;
+    mod.visit_config = &visit_config;
+    return mod;
+}
+
+} // namespace
+
+events::Module* get_bed_tracker_module() noexcept {
+    static events::Module s_module = create_module();
+    return &s_module;
+}
+
+bool bed_tracker_get_bed(events::GameContext* ctx, minecraft::Vec3i* out_bed) noexcept {
+    if (!s_has_bed || s_world == nullptr ||
+        ctx->jni->env->IsSameObject(s_world, ctx->world) == JNI_FALSE) {
+        return false;
+    }
+    *out_bed = s_bed;
+    return true;
+}
+
+bool find_nearest_bed(events::GameContext* ctx, const minecraft::Vec3i& center, int radius,
+                      minecraft::Vec3i* out_bed) noexcept {
+    events::JniContext* jni = ctx->jni;
+    JNIEnv* env = jni->env;
+    jobject mutable_pos =
+        (jni->mappings->version != 0) ? minecraft::block_pos_new(jni, 0, 0, 0) : nullptr;
+
+    bool found = false;
+    int best_distance = 0;
+    for (int x = center.x - radius; x <= center.x + radius; ++x) {
+        for (int z = center.z - radius; z <= center.z + radius; ++z) {
+            // One local frame per column keeps the JNI local reference table small.
+            if (env->PushLocalFrame(256) != 0) {
+                return found;
+            }
+            for (int y = std::max(0, center.y - radius); y <= std::min(255, center.y + radius); ++y) {
+                jobject block = minecraft::world_get_block_mutable_pos(jni, ctx->world, mutable_pos, x, y, z);
+                if (minecraft::block_get_id(jni, block) == kBedBlockId) {
+                    const int dx = x - center.x, dy = y - center.y, dz = z - center.z;
+                    const int distance = dx * dx + dy * dy + dz * dz;
+                    if (!found || distance < best_distance) {
+                        found = true;
+                        best_distance = distance;
+                        *out_bed = {x, y, z};
+                    }
+                }
+                env->DeleteLocalRef(block);
+            }
+            env->PopLocalFrame(nullptr);
+        }
+    }
+    return found;
+}
+
+} // namespace slinky::modules
