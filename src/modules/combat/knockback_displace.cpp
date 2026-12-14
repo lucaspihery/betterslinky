@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdio>
 
+#include <glad/glad.h>
+
 #include "config/settings.hpp"
 #include "gui/widgets.hpp"
 #include "minecraft/game_helpers.hpp"
@@ -34,11 +36,18 @@ int32_t s_cooldown_ticks = 0;
 math::Vec2f s_saved_rotation{};
 int32_t s_strafe_sign = 0;
 
+bool s_render_indicator = false;
+uint32_t s_indicator_fade_ticks = 0;
+math::Vec3d s_indicator_target_pos{};
+math::Vec3d s_indicator_target_prev_pos{};
+float s_indicator_displaced_yaw = 0.0f;
+
 void on_outgoing_packet(void* event) noexcept;
 void on_rotation_spoof_query(void* event) noexcept;
 void on_pre_attack_or_use_entity(void* event) noexcept;
 void on_post_attack_or_use_entity(void* event) noexcept;
 void on_post_living_update(void* event) noexcept;
+void on_render_world_3d(void* event) noexcept;
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept;
 void visit_config(config::ConfigArchive* ar) noexcept;
 int format_hud_tag(char* out_buf) noexcept;
@@ -55,6 +64,11 @@ struct KnockbackDisplaceModule {
     config::BoolSetting hide_rotation{{}, "Hide rotation from players", false, false};
     config::BoolSetting use_last_strafe{{}, "Use last strafe direction", false, false};
 
+    config::BoolSetting show_indicator{{}, "Show direction indicator", true, true};
+    config::ColorSetting indicator_color{"Color", {0.99f, 0.2f, 0.2f}, {0.99f, 0.2f, 0.2f}};
+    config::FloatSetting indicator_line_width{{}, "Line width", "%0.0f px", 1.0f, 0.0f, 1.0f, 4.0f, 2.0f, 2.0f};
+    config::FloatSetting indicator_length{{}, "Length", "%.1f blocks", 0.1f, 0.0f, 1.0f, 5.0f, 3.0f, 3.0f};
+
     KnockbackDisplaceModule() noexcept {
         base.name = "Knockback Displace";
         base.description = "Allows dealing knockback at a different angle.";
@@ -68,6 +82,7 @@ struct KnockbackDisplaceModule {
         base.events[events::kEventPreAttackOrUseEntity] = {&on_pre_attack_or_use_entity, 1000};
         base.events[events::kEventPostAttackOrUseEntity] = {&on_post_attack_or_use_entity, 0};
         base.events[events::kEventPostLivingUpdate] = {&on_post_living_update, 1000};
+        base.events[events::kEventRenderWorld3D] = {&on_render_world_3d, 0};
         base.render_settings = &render_settings;
         base.visit_config = &visit_config;
         base.format_hud_tag = &format_hud_tag;
@@ -181,6 +196,14 @@ void on_pre_attack_or_use_entity(void* event) noexcept {
     mc::queue_aim_rotation_delta({yaw_delta, pitch_delta});
     mc::apply_pending_aim_rotation(ctx->jni, ctx->local_player, false);
 
+    if (s_mod.show_indicator.value) {
+        s_indicator_target_prev_pos = mc::entity_get_prev_position(ctx->jni, target_mp);
+        s_indicator_target_pos = mc::entity_get_position(ctx->jni, target_mp);
+        s_indicator_displaced_yaw = s_saved_rotation.x + yaw_delta;
+        s_indicator_fade_ticks = 20;
+        s_render_indicator = true;
+    }
+
     if (s_mod.hide_rotation.value) {
         s_hold_outbound.exchange(true, std::memory_order_seq_cst);
     }
@@ -231,8 +254,82 @@ void on_post_living_update(void* event) noexcept {
         s_displacing_this_tick = false;
     }
 
+    if (s_render_indicator) {
+        if (s_indicator_fade_ticks > 0) {
+            --s_indicator_fade_ticks;
+        } else {
+            s_render_indicator = false;
+        }
+    }
+
     const bool hold_next = s_displaced_prev_tick ? s_mod.hide_rotation.value : false;
     s_hold_outbound.exchange(hold_next, std::memory_order_seq_cst);
+}
+
+void on_render_world_3d(void* event) noexcept {
+    if (!s_render_indicator || !s_mod.show_indicator.value) {
+        return;
+    }
+
+    auto* ev = static_cast<events::RenderWorld3DEvent*>(event);
+    if (ev->is_hand_pass) {
+        return;
+    }
+
+    const double pt = static_cast<double>(ev->partial_ticks);
+    const math::Vec3d target_interp = math::vec3_lerp(s_indicator_target_prev_pos, s_indicator_target_pos, pt);
+    const math::Vec3d rel = math::vec3_sub(target_interp, ev->render_pos);
+
+    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+    const double yaw_rad = static_cast<double>(s_indicator_displaced_yaw) * kDeg2Rad;
+    const double dir_x = -std::sin(yaw_rad);
+    const double dir_z = std::cos(yaw_rad);
+
+    const double length = static_cast<double>(s_mod.indicator_length.value);
+    const float alpha = static_cast<float>(s_indicator_fade_ticks) / 20.0f;
+    const math::Color3f col = s_mod.indicator_color.value;
+
+    const float x0 = static_cast<float>(rel.x);
+    const float y0 = static_cast<float>(rel.y + 0.5);
+    const float z0 = static_cast<float>(rel.z);
+    const float x1 = static_cast<float>(rel.x + dir_x * length);
+    const float y1 = y0;
+    const float z1 = static_cast<float>(rel.z + dir_z * length);
+
+    glLineWidth(s_mod.indicator_line_width.value);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_DEPTH_TEST);
+
+    glBegin(GL_LINES);
+    glColor4f(col.r, col.g, col.b, alpha);
+    glVertex3f(x0, y0, z0);
+    glVertex3f(x1, y1, z1);
+    glEnd();
+
+    constexpr float kArrowLen = 0.4f;
+    constexpr float kArrowAngle = 25.0f;
+    const double arrow_angle_rad = kArrowAngle * kDeg2Rad;
+    const double cos_a = std::cos(arrow_angle_rad);
+    const double sin_a = std::sin(arrow_angle_rad);
+
+    const double left_x = -(dir_x * cos_a - dir_z * sin_a);
+    const double left_z = -(dir_z * cos_a + dir_x * sin_a);
+    const double right_x = -(dir_x * cos_a + dir_z * sin_a);
+    const double right_z = -(dir_z * cos_a - dir_x * sin_a);
+
+    glBegin(GL_LINES);
+    glColor4f(col.r, col.g, col.b, alpha);
+    glVertex3f(x1, y1, z1);
+    glVertex3f(x1 + static_cast<float>(left_x * kArrowLen), y1, z1 + static_cast<float>(left_z * kArrowLen));
+    glVertex3f(x1, y1, z1);
+    glVertex3f(x1 + static_cast<float>(right_x * kArrowLen), y1, z1 + static_cast<float>(right_z * kArrowLen));
+    glEnd();
+
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glEnable(GL_TEXTURE_2D);
 }
 
 // sub_18006C780
@@ -245,6 +342,14 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_mod.cooldown.render(gui, renderer);
     s_mod.angle.render(gui, renderer);
     s_mod.hide_rotation.render(gui, renderer);
+
+    gui::widgets::render_section_header(gui, renderer, "Indicator");
+    s_mod.show_indicator.render(gui, renderer);
+    if (s_mod.show_indicator.value) {
+        s_mod.indicator_color.render(gui, renderer);
+        s_mod.indicator_line_width.render(gui, renderer);
+        s_mod.indicator_length.render(gui, renderer);
+    }
 
     gui::widgets::render_section_header(gui, renderer, "Condition");
     s_mod.require_no_kb.render(gui, renderer);
@@ -264,6 +369,10 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_mod.require_weapon.visit(ar, "require_weapon");
     s_mod.require_kb_enchant.visit(ar, "require_kb_enchant");
     s_mod.require_facing_away.visit(ar, "require_facing_away");
+    s_mod.show_indicator.visit(ar, "show_indicator");
+    s_mod.indicator_color.visit(ar, "indicator_color");
+    s_mod.indicator_line_width.visit(ar, "indicator_line_width");
+    s_mod.indicator_length.visit(ar, "indicator_length");
 }
 
 // sub_18006C950
