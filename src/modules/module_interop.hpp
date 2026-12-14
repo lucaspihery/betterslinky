@@ -118,7 +118,7 @@ void friends_on_middle_click(events::JniContext* jni, events::ModuleManager* man
 const commands::CommandSpec& get_friends_command_spec() noexcept;
 
 // ============================================================================
-// Visual Hook Callbacks (Name Tags, Chams, No Hurt Cam)
+// Visual Hook Callbacks (Name Tags, Chams, Outline, No Hurt Cam)
 // ============================================================================
 
 // RendererLivingEntity.canRenderName hook delegate (sub_18005D570)
@@ -126,6 +126,17 @@ bool nametags_can_render_vanilla_name(
     events::JniContext* jni,
     jobject renderer,
     jobject entity) noexcept;
+
+// RenderPlayer.doRender hook delegate for outline glow effect
+void outline_render_living_model(
+    events::JniContext* jni,
+    jobject renderer,
+    jobject entity,
+    double x,
+    double y,
+    double z,
+    float entity_yaw,
+    float partial_ticks) noexcept;
 
 // RenderPlayer.doRender hook delegate for wallhack polygon offset (sub_18005FB30)
 void chams_render_living_model(
