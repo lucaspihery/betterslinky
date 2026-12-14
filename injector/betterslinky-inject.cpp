@@ -1,18 +1,17 @@
-﻿// betterslinky-inject.cpp â€” BetterSlinky DLL Injector
+﻿// betterslinky-inject.cpp — BetterSlinky DLL Injector
 //
-// Build:
-//   clang-cl /nologo /EHsc /O2 /W3 /Fe:betterslinky-inject.exe ^
-//       injector/betterslinky-inject.cpp user32.lib kernel32.lib advapi32.lib
+// Two injection modes:
+//   Default       : LoadLibraryW (classic, simple)
+//   --manual-map  : Manual map (no LoadLibrary, hidden from module lists)
 //
-// Improvements over OpenSlinky's slinky-inject.cpp:
-//   - ANSI color output with VT sequence detection
-//   - Spinner animation with --no-anim / --no-color flags
-//   - Broader Minecraft process detection (java, javaw, minecraft launchers)
-//   - SE_DEBUG_NAME privilege acquisition for restricted processes
-//   - PE header validation before injection (checks x64 / valid DLL)
-//   - More DLL search paths relative to the injector directory
-//   - Cleaner error messages including GetLastError context
-//   - --list highlights Minecraft-related processes in green
+// Build (all modes):
+//   clang-cl /nologo /EHsc /O2 /W3 /std:c++17 ^
+//       /Fe:betterslinky-inject.exe ^
+//       injector/betterslinky-inject.cpp injector/manual_map.cpp ^
+//       user32.lib kernel32.lib advapi32.lib
+//
+// Or via CMake:
+//   cmake --build build --target betterslinky_inject
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -21,13 +20,15 @@
 #include <wchar.h>
 #include <stdarg.h>
 
-// â”€â”€ build config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+#include "manual_map.h"
 
-#define VERSION         "1.0.0"
+// == build config =============================================================
+
+#define VERSION         "2.0.0"
 #define DEFAULT_DLL     L"libslinky.dll"
-#define INJECT_TIMEOUT  20000   // ms
+#define INJECT_TIMEOUT  20000   // ms (LoadLibraryW path)
 
-// â”€â”€ ANSI colors â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == ANSI colors ==============================================================
 
 #define COL_RESET   "\x1b[0m"
 #define COL_BOLD    "\x1b[1m"
@@ -35,6 +36,7 @@
 #define COL_GREEN   "\x1b[32m"
 #define COL_YELLOW  "\x1b[33m"
 #define COL_CYAN    "\x1b[36m"
+#define COL_MAGENTA "\x1b[35m"
 
 static bool g_color = true;
 static bool g_anim  = true;
@@ -48,37 +50,34 @@ static void enable_vt_colors() {
         g_color = false;
 }
 
-static void log_ok(const char *fmt, ...) {
+void log_ok(const char* fmt, ...) {
     fputs(g_color ? COL_GREEN "[+] " COL_RESET : "[+] ", stdout);
     va_list va; va_start(va, fmt); vprintf(fmt, va); va_end(va);
     putchar('\n'); fflush(stdout);
 }
-static void log_info(const char *fmt, ...) {
+void log_info(const char* fmt, ...) {
     fputs(g_color ? COL_CYAN "[*] " COL_RESET : "[*] ", stdout);
     va_list va; va_start(va, fmt); vprintf(fmt, va); va_end(va);
     putchar('\n'); fflush(stdout);
 }
-static void log_warn(const char *fmt, ...) {
+void log_warn(const char* fmt, ...) {
     fputs(g_color ? COL_YELLOW "[!] " COL_RESET : "[!] ", stdout);
     va_list va; va_start(va, fmt); vprintf(fmt, va); va_end(va);
     putchar('\n'); fflush(stdout);
 }
-static void log_err(const char *fmt, ...) {
+void log_err(const char* fmt, ...) {
     fputs(g_color ? COL_RED "[-] " COL_RESET : "[-] ", stderr);
     va_list va; va_start(va, fmt); vfprintf(stderr, fmt, va); va_end(va);
     fputc('\n', stderr); fflush(stderr);
 }
 
-// â”€â”€ spinner â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == spinner ==================================================================
 
 static int g_spin_idx = 0;
-
-static void spin(const char *msg) {
+static void spin(const char* msg) {
     if (!g_anim) return;
-    static const char *FRAMES = "|/-\\";
-    printf("\r%s%c%s %s... ",
-        g_color ? COL_CYAN : "", FRAMES[g_spin_idx++ & 3],
-        g_color ? COL_RESET : "", msg);
+    static const char* F = "|/-\\";
+    printf("\r%s%c%s %s... ", g_color ? COL_CYAN : "", F[g_spin_idx++ & 3], g_color ? COL_RESET : "", msg);
     fflush(stdout);
 }
 static void spin_clear() {
@@ -87,24 +86,10 @@ static void spin_clear() {
     fflush(stdout);
 }
 
-// â”€â”€ process detection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == process detection ========================================================
 
-// Window class prefixes used by LWJGL / GLFW (Minecraft's display library)
-static const wchar_t *MC_WINDOW_CLASSES[] = {
-    L"LWJGL",           // LWJGL 2 â€” classic 1.8.9
-    L"GLFW30",          // LWJGL 3 / GLFW â€” 1.13+
-    L"LWJGL Canary",    // Some modded variants
-    nullptr
-};
-
-// Process names to fall back to when no window matches
-static const wchar_t *MC_PROC_NAMES[] = {
-    L"javaw.exe",
-    L"java.exe",
-    L"minecraft.exe",
-    L"minecraftlauncher.exe",
-    nullptr
-};
+static const wchar_t* MC_WINDOW_CLASSES[] = { L"LWJGL", L"GLFW30", L"LWJGL Canary", nullptr };
+static const wchar_t* MC_PROC_NAMES[]     = { L"javaw.exe", L"java.exe", L"minecraft.exe", L"minecraftlauncher.exe", nullptr };
 
 struct EnumCtx { DWORD pid; bool found; };
 
@@ -113,9 +98,8 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp) {
     WCHAR cls[64] = {};
     GetClassNameW(hwnd, cls, 64);
     for (int i = 0; MC_WINDOW_CLASSES[i]; ++i) {
-        size_t n = wcslen(MC_WINDOW_CLASSES[i]);
-        if (wcsncmp(cls, MC_WINDOW_CLASSES[i], n) == 0) {
-            auto *ctx = reinterpret_cast<EnumCtx*>(lp);
+        if (wcsncmp(cls, MC_WINDOW_CLASSES[i], wcslen(MC_WINDOW_CLASSES[i])) == 0) {
+            auto* ctx = reinterpret_cast<EnumCtx*>(lp);
             GetWindowThreadProcessId(hwnd, &ctx->pid);
             ctx->found = true;
             return FALSE;
@@ -125,40 +109,33 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp) {
 }
 
 static DWORD find_minecraft_pid() {
-    // 1. Prefer the LWJGL / GLFW window â€” only the in-game window matches
     EnumCtx ctx = {};
     EnumWindows(enum_windows_cb, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.found) return ctx.pid;
 
-    // 2. Fall back to process name scan
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe = { sizeof(pe) };
     DWORD found = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
-            for (int i = 0; MC_PROC_NAMES[i]; ++i) {
-                if (_wcsicmp(pe.szExeFile, MC_PROC_NAMES[i]) == 0) {
-                    found = pe.th32ProcessID; break;
-                }
-            }
+            for (int i = 0; MC_PROC_NAMES[i]; ++i)
+                if (_wcsicmp(pe.szExeFile, MC_PROC_NAMES[i]) == 0) { found = pe.th32ProcessID; break; }
         } while (!found && Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
     return found;
 }
 
-static DWORD find_pid_by_name(const wchar_t *substr) {
+static DWORD find_pid_by_name(const wchar_t* substr) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe = { sizeof(pe) };
     DWORD found = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, substr) == 0 ||
-                wcsstr(pe.szExeFile, substr) != nullptr) {
-                found = pe.th32ProcessID; break;
-            }
+            if (_wcsicmp(pe.szExeFile, substr) == 0 || wcsstr(pe.szExeFile, substr))
+                { found = pe.th32ProcessID; break; }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
@@ -169,8 +146,7 @@ static void list_processes() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) { log_err("Snapshot failed"); return; }
     PROCESSENTRY32W pe = { sizeof(pe) };
-    if (g_color) printf(COL_BOLD "  %-8s  %s\n" COL_RESET, "PID", "Name");
-    else         printf("  %-8s  %s\n",              "PID", "Name");
+    printf(g_color ? COL_BOLD "  %-8s  %s\n" COL_RESET : "  %-8s  %s\n", "PID", "Name");
     printf("  --------  ----------------------\n");
     if (Process32FirstW(snap, &pe)) {
         do {
@@ -186,7 +162,7 @@ static void list_processes() {
     CloseHandle(snap);
 }
 
-// â”€â”€ debug privilege â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == privilege ================================================================
 
 static bool acquire_debug_privilege() {
     HANDLE tok;
@@ -202,32 +178,24 @@ static bool acquire_debug_privilege() {
     return ok;
 }
 
-// â”€â”€ DLL path resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == DLL path resolution ======================================================
 
 #define PATH_MAX_W 32768
 
-static bool resolve_dll_path(const wchar_t *hint, wchar_t *out, DWORD len) {
+static bool resolve_dll_path(const wchar_t* hint, wchar_t* out, DWORD len) {
     if (hint) {
-        if (GetFileAttributesW(hint) != INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(hint) != INVALID_FILE_ATTRIBUTES)
             return GetFullPathNameW(hint, len, out, nullptr) != 0;
-        }
         return false;
     }
-
-    // Build directory of this injector executable
     wchar_t self[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    wchar_t *sep = wcsrchr(self, L'\\');
+    wchar_t* sep = wcsrchr(self, L'\\');
     wchar_t dir[MAX_PATH] = {};
     if (sep) wcsncpy_s(dir, MAX_PATH, self, sep - self);
 
-    static const wchar_t *SUFFIXES[] = {
-        L"",
-        L"\\..\\build\\cmake",
-        L"\\build\\cmake",
-        L"\\build",
-        L"\\bin",
-        nullptr
+    static const wchar_t* SUFFIXES[] = {
+        L"", L"\\..\\build\\cmake", L"\\build\\cmake", L"\\build", L"\\bin", nullptr
     };
     for (int i = 0; SUFFIXES[i]; ++i) {
         wchar_t cand[PATH_MAX_W] = {};
@@ -238,23 +206,19 @@ static bool resolve_dll_path(const wchar_t *hint, wchar_t *out, DWORD len) {
     return false;
 }
 
-// â”€â”€ PE validation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == PE validation ============================================================
 
-static bool validate_dll(const wchar_t *path, bool *out_x64) {
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ,
-                           nullptr, OPEN_EXISTING, 0, nullptr);
+static bool validate_dll(const wchar_t* path, bool* out_x64) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
-    IMAGE_DOS_HEADER dos = {};
-    DWORD rd = 0;
-    bool ok = ReadFile(f, &dos, sizeof(dos), &rd, nullptr) &&
-              dos.e_magic == IMAGE_DOS_SIGNATURE;
+    IMAGE_DOS_HEADER dos = {}; DWORD rd = 0;
+    bool ok = ReadFile(f, &dos, sizeof(dos), &rd, nullptr) && dos.e_magic == IMAGE_DOS_SIGNATURE;
     if (ok) {
         SetFilePointer(f, dos.e_lfanew, nullptr, FILE_BEGIN);
         DWORD sig = 0; ReadFile(f, &sig, 4, &rd, nullptr);
         ok = sig == IMAGE_NT_SIGNATURE;
         if (ok) {
-            IMAGE_FILE_HEADER fh = {};
-            ReadFile(f, &fh, sizeof(fh), &rd, nullptr);
+            IMAGE_FILE_HEADER fh = {}; ReadFile(f, &fh, sizeof(fh), &rd, nullptr);
             *out_x64 = (fh.Machine == IMAGE_FILE_MACHINE_AMD64);
         }
     }
@@ -262,10 +226,33 @@ static bool validate_dll(const wchar_t *path, bool *out_x64) {
     return ok;
 }
 
-// â”€â”€ injection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == DLL file reader (manual map) =============================================
 
-static bool inject(DWORD pid, const wchar_t *dll_path) {
+static BYTE* read_dll_file(const wchar_t* path, SIZE_T* out_size) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return nullptr;
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(f, &sz)) { CloseHandle(f); return nullptr; }
+    auto* buf = (BYTE*)VirtualAlloc(nullptr, (SIZE_T)sz.QuadPart,
+                                    MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) { CloseHandle(f); return nullptr; }
+    DWORD rd = 0;
+    if (!ReadFile(f, buf, (DWORD)sz.QuadPart, &rd, nullptr)) {
+        VirtualFree(buf, 0, MEM_RELEASE); CloseHandle(f); return nullptr;
+    }
+    CloseHandle(f);
+    *out_size = (SIZE_T)sz.QuadPart;
+    return buf;
+}
+
+// == injection ================================================================
+
+static bool g_manual_map = false;
+
+static bool inject(DWORD pid, const wchar_t* dll_path) {
     log_info("Target PID : %lu", (unsigned long)pid);
+    log_info("Mode       : %s",
+        g_manual_map ? "manual map (hidden from module list)" : "LoadLibraryW");
 
     if (acquire_debug_privilege())
         log_info("Debug privilege acquired");
@@ -277,24 +264,39 @@ static bool inject(DWORD pid, const wchar_t *dll_path) {
     if (!proc) {
         DWORD e = GetLastError();
         if (e == ERROR_ACCESS_DENIED)
-            log_err("Access denied (error %lu) â€” try running as Administrator", (unsigned long)e);
+            log_err("Access denied (error %lu) — try running as Administrator", (unsigned long)e);
         else
             log_err("OpenProcess failed (error %lu)", (unsigned long)e);
         return false;
     }
 
-    // Reject 32-bit targets â€” the DLL is x64 only
     BOOL wow64 = FALSE;
     if (IsWow64Process(proc, &wow64) && wow64) {
-        log_err("Target process is 32-bit; %ls is x64-only", DEFAULT_DLL);
-        CloseHandle(proc);
-        return false;
+        log_err("Target is 32-bit; %ls is x64-only", DEFAULT_DLL);
+        CloseHandle(proc); return false;
     }
 
-    // Validate DLL before writing anything into the target
+    // ---- manual map ---------------------------------------------------------
+    if (g_manual_map) {
+        SIZE_T dll_size = 0;
+        BYTE* dll_data = read_dll_file(dll_path, &dll_size);
+        if (!dll_data) {
+            log_err("Cannot read DLL: %ls (error %lu)", dll_path, (unsigned long)GetLastError());
+            CloseHandle(proc); return false;
+        }
+        log_ok("DLL loaded into local memory (%zu bytes)", dll_size);
+
+        bool result = ManualMapDll(proc, dll_data);
+        VirtualFree(dll_data, 0, MEM_RELEASE);
+        CloseHandle(proc);
+        if (!result) log_err("Manual map injection failed");
+        return result;
+    }
+
+    // ---- LoadLibraryW -------------------------------------------------------
     bool dll_x64 = false;
     if (!validate_dll(dll_path, &dll_x64)) {
-        log_warn("DLL failed PE validation â€” not a valid PE file, proceeding anyway");
+        log_warn("DLL failed PE validation — not a valid PE, proceeding anyway");
     } else if (!dll_x64) {
         log_err("DLL is 32-bit but target is 64-bit");
         CloseHandle(proc); return false;
@@ -302,52 +304,39 @@ static bool inject(DWORD pid, const wchar_t *dll_path) {
         log_ok("DLL validated (x64 PE)");
     }
 
-    // Allocate remote memory for the DLL path string
     SIZE_T path_bytes = (wcslen(dll_path) + 1) * sizeof(wchar_t);
-    void *remote = VirtualAllocEx(proc, nullptr, path_bytes,
-                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote) {
-        log_err("VirtualAllocEx failed (error %lu)", (unsigned long)GetLastError());
-        CloseHandle(proc); return false;
-    }
-    if (!WriteProcessMemory(proc, remote, dll_path, path_bytes, nullptr)) {
-        log_err("WriteProcessMemory failed (error %lu)", (unsigned long)GetLastError());
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+    void* remote = VirtualAllocEx(proc, nullptr, path_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote || !WriteProcessMemory(proc, remote, dll_path, path_bytes, nullptr)) {
+        log_err("Remote memory write failed (error %lu)", (unsigned long)GetLastError());
+        if (remote) VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
         CloseHandle(proc); return false;
     }
     log_ok("Path written to remote memory");
 
-    // kernel32!LoadLibraryW is at the same VA in every x64 process
     auto load_lib = (LPTHREAD_START_ROUTINE)GetProcAddress(
         GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     if (!load_lib) {
-        log_err("Could not resolve LoadLibraryW");
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseHandle(proc); return false;
+        log_err("Cannot resolve LoadLibraryW");
+        VirtualFreeEx(proc, remote, 0, MEM_RELEASE); CloseHandle(proc); return false;
     }
 
     HANDLE thread = CreateRemoteThread(proc, nullptr, 0, load_lib, remote, 0, nullptr);
     if (!thread) {
         log_err("CreateRemoteThread failed (error %lu)", (unsigned long)GetLastError());
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseHandle(proc); return false;
+        VirtualFreeEx(proc, remote, 0, MEM_RELEASE); CloseHandle(proc); return false;
     }
     log_ok("Remote thread started");
 
-    // Poll with spinner until the thread finishes or times out
-    log_info("Waiting up to %d s for DLL to initialise...", INJECT_TIMEOUT / 1000);
-    DWORD elapsed = 0;
-    DWORD result  = WAIT_TIMEOUT;
+    log_info("Waiting up to %d s...", INJECT_TIMEOUT / 1000);
+    DWORD elapsed = 0, res = WAIT_TIMEOUT;
     while (elapsed < INJECT_TIMEOUT) {
-        spin("Loading");
-        result = WaitForSingleObject(thread, 100);
-        elapsed += 100;
-        if (result != WAIT_TIMEOUT) break;
+        spin("Loading"); res = WaitForSingleObject(thread, 100); elapsed += 100;
+        if (res != WAIT_TIMEOUT) break;
     }
     spin_clear();
 
-    if (result == WAIT_TIMEOUT) {
-        log_warn("Timed out â€” DLL may still be initialising in the background");
+    if (res == WAIT_TIMEOUT) {
+        log_warn("Timed out — DLL may still be loading");
         TerminateThread(thread, 0);
     }
 
@@ -358,48 +347,52 @@ static bool inject(DWORD pid, const wchar_t *dll_path) {
     CloseHandle(proc);
 
     if (!exit_code) {
-        log_err("LoadLibraryW returned NULL â€” injection failed");
-        log_err("Possible causes: missing dependencies, DLL init crash, bad path");
+        log_err("LoadLibraryW returned NULL — injection failed");
+        log_err("Check: DLL exists, all dependencies are present");
         return false;
     }
-    log_ok("Injected! Module handle low-32: 0x%08lx", (unsigned long)exit_code);
+    log_ok("Injected! Module handle: 0x%08lx", (unsigned long)exit_code);
     return true;
 }
 
-// â”€â”€ usage â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == usage ====================================================================
 
-static void usage(const char *name) {
-    if (g_color)
-        printf(COL_BOLD COL_CYAN "BetterSlinky Injector v" VERSION COL_RESET "\n\n");
-    else
-        printf("BetterSlinky Injector v" VERSION "\n\n");
+static void usage(const char* name) {
+    if (g_color) printf(COL_BOLD COL_CYAN "BetterSlinky Injector v" VERSION COL_RESET "\n\n");
+    else         printf("BetterSlinky Injector v" VERSION "\n\n");
     printf("Usage: %s [options]\n\n", name);
-    printf("  -p, --pid   <pid>    Inject into a specific PID\n");
-    printf("  -n, --name  <name>   Target first process whose name contains <name>\n");
-    printf("  -l, --lib   <path>   DLL to inject (default: %ls)\n", DEFAULT_DLL);
-    printf("  --list               List all running processes\n");
-    printf("  --no-anim            Disable spinner\n");
-    printf("  --no-color           Disable colour output\n");
-    printf("  -h, --help           Show this help\n\n");
-    printf("With no target flag the injector auto-detects Minecraft.\n");
+    printf("  -p, --pid        <pid>   Inject into a specific PID\n");
+    printf("  -n, --name       <name>  Target first process whose name contains <name>\n");
+    printf("  -l, --lib        <path>  DLL to inject (default: %ls)\n", DEFAULT_DLL);
+    printf("  -m, --manual-map         Use manual map (hidden from module list)\n");
+    printf("  --list                   List all running processes\n");
+    printf("  --no-anim                Disable spinner\n");
+    printf("  --no-color               Disable colour output\n");
+    printf("  -h, --help               Show this help\n\n");
+    printf("With no target flag the injector auto-detects Minecraft.\n\n");
+    printf("Injection modes:\n");
+    printf("  default       LoadLibraryW  — simple, DLL visible in module list\n");
+    printf("  -m            Manual map    — no LoadLibrary, hidden from module lists,\n");
+    printf("                               supports C++ exceptions, TLS, section cleanup\n");
 }
 
-// â”€â”€ entry point â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// == entry point ==============================================================
 
-int wmain(int argc, wchar_t **argv) {
+int wmain(int argc, wchar_t** argv) {
     enable_vt_colors();
 
     DWORD          target_pid = 0;
-    const wchar_t *proc_name  = nullptr;
-    const wchar_t *dll_hint   = nullptr;
+    const wchar_t* proc_name  = nullptr;
+    const wchar_t* dll_hint   = nullptr;
     bool           do_list    = false;
 
     for (int i = 1; i < argc; ++i) {
-        const wchar_t *a = argv[i];
-        if      (wcscmp(a, L"--no-anim")  == 0) g_anim  = false;
-        else if (wcscmp(a, L"--no-color") == 0) g_color = false;
-        else if (wcscmp(a, L"--list")     == 0) do_list = true;
-        else if (wcscmp(a, L"-h")  == 0 || wcscmp(a, L"--help") == 0)
+        const wchar_t* a = argv[i];
+        if      (wcscmp(a, L"--no-anim")    == 0) g_anim       = false;
+        else if (wcscmp(a, L"--no-color")   == 0) g_color      = false;
+        else if (wcscmp(a, L"--list")       == 0) do_list      = true;
+        else if (wcscmp(a, L"-m") == 0 || wcscmp(a, L"--manual-map") == 0) g_manual_map = true;
+        else if (wcscmp(a, L"-h") == 0 || wcscmp(a, L"--help")       == 0)
             { usage("betterslinky-inject.exe"); return 0; }
         else if ((wcscmp(a, L"-p") == 0 || wcscmp(a, L"--pid")  == 0) && i + 1 < argc)
             target_pid = (DWORD)_wtoi(argv[++i]);
@@ -415,16 +408,14 @@ int wmain(int argc, wchar_t **argv) {
     if (g_color) printf(COL_BOLD COL_CYAN "\nBetterSlinky Injector v" VERSION COL_RESET "\n\n");
     else         printf("\nBetterSlinky Injector v" VERSION "\n\n");
 
-    // Resolve DLL path
     wchar_t dll_path[PATH_MAX_W] = {};
     if (!resolve_dll_path(dll_hint, dll_path, PATH_MAX_W)) {
         if (dll_hint) log_err("DLL not found: %ls", dll_hint);
-        else          log_err("Cannot locate %ls â€” use -l <path> to specify it", DEFAULT_DLL);
+        else          log_err("Cannot locate %ls — use -l <path>", DEFAULT_DLL);
         return 1;
     }
     log_info("DLL : %ls", dll_path);
 
-    // Determine target PID
     if (!target_pid) {
         if (proc_name) {
             spin("Searching"); Sleep(200); spin_clear();
@@ -434,8 +425,8 @@ int wmain(int argc, wchar_t **argv) {
             spin("Auto-detecting Minecraft"); Sleep(300); spin_clear();
             target_pid = find_minecraft_pid();
             if (!target_pid) {
-                log_err("Minecraft not found â€” make sure a world is loaded");
-                log_info("Or use --list to see all processes and -p <pid> to target one");
+                log_err("Minecraft not found — make sure a world is loaded");
+                log_info("Use --list to see all processes and -p <pid> to target one");
                 return 1;
             }
             log_ok("Minecraft found (PID %lu)", (unsigned long)target_pid);
@@ -444,4 +435,3 @@ int wmain(int argc, wchar_t **argv) {
 
     return inject(target_pid, dll_path) ? 0 : 1;
 }
-

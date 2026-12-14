@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+﻿cmake_minimum_required(VERSION 3.20)
 project(openslinky VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
@@ -304,11 +304,12 @@ endif()
 
 # ============================================================================
 # 5. Injector Executable (etterslinky-inject.exe)
-#    Standalone Win32 DLL injector — no Windows SDK required.
+#    Standalone Win32 DLL injector â€” no Windows SDK required.
 #    Compatible with clang-cl and MinGW-w64.
 # ============================================================================
 add_executable(betterslinky_inject
     injector/betterslinky-inject.cpp
+    injector/manual_map.cpp
 )
 
 set_target_properties(betterslinky_inject PROPERTIES
