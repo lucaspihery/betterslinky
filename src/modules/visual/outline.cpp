@@ -25,6 +25,7 @@ config::FloatSetting s_thickness{
 config::FloatSetting s_intensity{
     {}, "Intensity", "%0.2f", 0.05f, 0.0f, 0.25f, 3.0f, 1.50f, 0.0f
 };
+config::BoolSetting s_occluded_only{{}, "Occluded only", false, false};
 config::BoolSetting s_ignore_friends{{}, "Ignore friends", false, false};
 config::BoolSetting s_hide_in_inventory{{}, "Hide in inventory", true, false};
 
@@ -46,6 +47,7 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_thickness.render(gui, renderer);
     s_intensity.render(gui, renderer);
     gui::widgets::render_section_header(gui, renderer, "Filters");
+    s_occluded_only.render(gui, renderer);
     s_ignore_friends.render(gui, renderer);
     s_hide_in_inventory.render(gui, renderer);
 }
@@ -55,6 +57,7 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_color.visit(ar, "color");
     s_thickness.visit(ar, "thickness");
     s_intensity.visit(ar, "intensity");
+    s_occluded_only.visit(ar, "occluded_only");
     s_ignore_friends.visit(ar, "ignore_friends");
     s_hide_in_inventory.visit(ar, "hide_in_inventory");
 }
@@ -105,7 +108,11 @@ void outline_render_living_model(
 
     // Raw GL calls bypass GlStateManager tracking so the entity renderer's
     // internal GlStateManager calls become no-ops and our state sticks.
-    glDisable(GL_DEPTH_TEST);
+    if (s_occluded_only.value) {
+        glDepthFunc(GL_GREATER);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_LIGHTING);
     glEnable(GL_BLEND);
@@ -131,7 +138,11 @@ void outline_render_living_model(
 
     // Restore GL state to match GlStateManager's tracked values.
     glCullFace(GL_BACK);
-    glEnable(GL_DEPTH_TEST);
+    if (s_occluded_only.value) {
+        glDepthFunc(GL_LEQUAL);
+    } else {
+        glEnable(GL_DEPTH_TEST);
+    }
     glEnable(GL_TEXTURE_2D);
     glEnable(GL_LIGHTING);
     glDisable(GL_BLEND);
