@@ -184,6 +184,7 @@ set(SLINKY_MODULE_SOURCES
     src/modules/visual/name_tags.cpp
     src/modules/visual/no_hurt_cam.cpp
     src/modules/visual/notifications.cpp
+    src/modules/visual/outline.cpp
     src/modules/visual/player_esp.cpp
     src/modules/visual/pointers.cpp
     src/modules/visual/trajectories.cpp

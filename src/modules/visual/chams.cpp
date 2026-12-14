@@ -58,10 +58,14 @@ void chams_render_living_model(
         minecraft::renderer_living_do_render_super(
             jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
         glDisable(GL_POLYGON_OFFSET_FILL);
+        outline_render_living_model(
+            jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
         return;
     }
 
     minecraft::renderer_living_do_render_super(
+        jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
+    outline_render_living_model(
         jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
 }
 

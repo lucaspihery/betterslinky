@@ -55,6 +55,7 @@
 #include "modules/visual/notifications.hpp"
 #include "modules/utility/no_use_delay.hpp"
 #include "modules/movement/null_move.hpp"
+#include "modules/visual/outline.hpp"
 #include "modules/combat/piercing.hpp"
 #include "modules/utility/ping_fix.hpp"
 #include "modules/visual/player_esp.hpp"
@@ -131,22 +132,23 @@ events::Module* const* get_module_registry() noexcept {
         get_notifications_module(),      // [52] Notifications
         get_no_use_delay_module(),       // [53] No Use Delay
         get_null_move_module(),          // [54] Null Move
-        get_piercing_module(),           // [55] Piercing
-        get_ping_fix_module(),           // [56] Ping Fix
-        get_player_esp_module(),         // [57] Player ESP
-        get_pointers_module(),           // [58] Pointers
-        get_reach_module(),              // [59] Reach
-        get_refill_module(),             // [60] Refill
-        get_safe_walk_module(),          // [61] Safe Walk
-        get_sprint_module(),             // [62] Sprint
-        get_sprint_reset_module(),       // [63] Sprint Reset
-        get_strafe_module(),             // [64] Strafe
-        get_teams_module(),              // [65] Teams
-        get_timer_module(),              // [66] Timer
-        get_timer_range_module(),        // [67] Timer Range
-        get_trajectories_module(),       // [68] Trajectories
-        get_velocity_module(),           // [69] Velocity
-        get_weapons_module(),            // [70] Weapons
+        get_outline_module(),            // [55] Outline
+        get_piercing_module(),           // [56] Piercing
+        get_ping_fix_module(),           // [57] Ping Fix
+        get_player_esp_module(),         // [58] Player ESP
+        get_pointers_module(),           // [59] Pointers
+        get_reach_module(),              // [60] Reach
+        get_refill_module(),             // [61] Refill
+        get_safe_walk_module(),          // [62] Safe Walk
+        get_sprint_module(),             // [63] Sprint
+        get_sprint_reset_module(),       // [64] Sprint Reset
+        get_strafe_module(),             // [65] Strafe
+        get_teams_module(),              // [66] Teams
+        get_timer_module(),              // [67] Timer
+        get_timer_range_module(),        // [68] Timer Range
+        get_trajectories_module(),       // [69] Trajectories
+        get_velocity_module(),           // [70] Velocity
+        get_weapons_module(),            // [71] Weapons
     };
     return s_registry;
 }
