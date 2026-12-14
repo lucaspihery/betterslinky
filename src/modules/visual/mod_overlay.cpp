@@ -19,7 +19,7 @@ namespace slinky::modules {
 
 namespace {
 
-constexpr size_t kMaxOverlayEntries = 70;
+constexpr size_t kMaxOverlayEntries = 71;
 
 // 80-byte active module HUD entry (@ 0x180318200)
 struct OverlayEntry {

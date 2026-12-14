@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <glad/glad.h>
 
 #include "config/settings.hpp"
@@ -100,191 +99,93 @@ size_t s_nametag_count = 0;                   // qword_180319AF0
 CachedNameTag s_nametags[kMaxCachedNameTags]{}; // unk_180319B00
 jobject s_render_item = nullptr;              // qword_18031D980
 
-// The score the server shows under player names (usually their health). There are no name
-// mappings for the scoreboard classes, so their members are found by signature through reflection.
-struct ScoreboardAccess {
-    bool resolved = false; // A lookup was attempted.
-    bool usable = false;
-    jfieldID world_scoreboard = nullptr;       // World.worldScoreboard
-    jmethodID objective_in_slot = nullptr;     // Scoreboard.getObjectiveInDisplaySlot(int)
-    jmethodID value_from_objective = nullptr;  // Scoreboard.getValueFromObjective(String, ScoreObjective)
-    jmethodID score_points = nullptr;          // Score.getScorePoints()
-    jfieldID objective_display_name = nullptr; // ScoreObjective.displayName
+// The score the server shows under player names (usually their health), read with the game's own
+// accessors. Names for 1.8.9: obfuscated (vanilla, Lunar), MCP and SRG.
+struct ScoreboardNames {
+    const char* world_scoreboard[2];     // World.getScoreboard
+    const char* objective_in_slot[2];    // Scoreboard.getObjectiveInDisplaySlot
+    const char* value_from_objective[2]; // Scoreboard.getValueFromObjective
+    const char* score_points[2];         // Score.getScorePoints
+    const char* objective_label[2];      // ScoreObjective.getDisplayName
 };
-ScoreboardAccess s_scoreboard{};
+#define SB "Lnet/minecraft/scoreboard/"
+constexpr ScoreboardNames kScoreboardNames[] = {
+    {{"Z", "()Lauo;"}, {"a", "(I)Lauk;"}, {"c", "(Ljava/lang/String;Lauk;)Laum;"}, {"c", "()I"},
+     {"d", "()Ljava/lang/String;"}},
+    {{"getScoreboard", "()" SB "Scoreboard;"},
+     {"getObjectiveInDisplaySlot", "(I)" SB "ScoreObjective;"},
+     {"getValueFromObjective", "(Ljava/lang/String;" SB "ScoreObjective;)" SB "Score;"},
+     {"getScorePoints", "()I"},
+     {"getDisplayName", "()Ljava/lang/String;"}},
+    {{"func_96441_U", "()" SB "Scoreboard;"},
+     {"func_96539_a", "(I)" SB "ScoreObjective;"},
+     {"func_96529_a", "(Ljava/lang/String;" SB "ScoreObjective;)" SB "Score;"},
+     {"func_96652_c", "()I"},
+     {"func_96678_d", "()Ljava/lang/String;"}},
+};
+#undef SB
 constexpr jint kBelowNameSlot = 2;
-constexpr jint kStaticModifier = 0x8;
-
-std::string class_name(JNIEnv* env, jobject cls, jmethodID get_name) noexcept {
-    auto name = static_cast<jstring>(env->CallObjectMethod(cls, get_name));
-    if (name == nullptr) {
-        return {};
-    }
-    const char* chars = env->GetStringUTFChars(name, nullptr);
-    std::string result = (chars != nullptr) ? chars : "";
-    if (chars != nullptr) {
-        env->ReleaseStringUTFChars(name, chars);
-    }
-    env->DeleteLocalRef(name);
-    return result;
-}
-
-void resolve_scoreboard_access(events::JniContext* jni, jobject world) noexcept {
-    s_scoreboard.resolved = true;
-    JNIEnv* env = jni->env;
-    if (env->PushLocalFrame(512) != 0) {
-        return;
-    }
-    [&]() noexcept {
-        jclass class_cls = env->FindClass("java/lang/Class");
-        jclass field_cls = env->FindClass("java/lang/reflect/Field");
-        jclass method_cls = env->FindClass("java/lang/reflect/Method");
-        if (class_cls == nullptr || field_cls == nullptr || method_cls == nullptr) {
-            return;
-        }
-        jmethodID get_name = env->GetMethodID(class_cls, "getName", "()Ljava/lang/String;");
-        jmethodID get_fields = env->GetMethodID(class_cls, "getDeclaredFields", "()[Ljava/lang/reflect/Field;");
-        jmethodID get_methods = env->GetMethodID(class_cls, "getDeclaredMethods", "()[Ljava/lang/reflect/Method;");
-        jmethodID is_enum = env->GetMethodID(class_cls, "isEnum", "()Z");
-        jmethodID is_primitive = env->GetMethodID(class_cls, "isPrimitive", "()Z");
-        jmethodID field_type = env->GetMethodID(field_cls, "getType", "()Ljava/lang/Class;");
-        jmethodID field_modifiers = env->GetMethodID(field_cls, "getModifiers", "()I");
-        jmethodID params_of = env->GetMethodID(method_cls, "getParameterTypes", "()[Ljava/lang/Class;");
-        jmethodID return_of = env->GetMethodID(method_cls, "getReturnType", "()Ljava/lang/Class;");
-        jmethodID method_modifiers = env->GetMethodID(method_cls, "getModifiers", "()I");
-
-        // Calls `visit(field, type)` for each instance field declared by `cls`.
-        const auto each_field = [&](jobject cls, auto&& visit) noexcept {
-            auto fields = static_cast<jobjectArray>(env->CallObjectMethod(cls, get_fields));
-            const jsize count = (fields != nullptr) ? env->GetArrayLength(fields) : 0;
-            for (jsize i = 0; i < count; ++i) {
-                jobject field = env->GetObjectArrayElement(fields, i);
-                if ((env->CallIntMethod(field, field_modifiers) & kStaticModifier) == 0) {
-                    visit(field, env->CallObjectMethod(field, field_type));
-                }
-            }
-        };
-        // First instance method of `cls` accepted by `matches(parameters, return type)`.
-        const auto find_method = [&](jobject cls, auto&& matches) noexcept -> jobject {
-            auto methods = static_cast<jobjectArray>(env->CallObjectMethod(cls, get_methods));
-            const jsize count = (methods != nullptr) ? env->GetArrayLength(methods) : 0;
-            for (jsize i = 0; i < count; ++i) {
-                jobject method = env->GetObjectArrayElement(methods, i);
-                if ((env->CallIntMethod(method, method_modifiers) & kStaticModifier) != 0) {
-                    continue;
-                }
-                auto params = static_cast<jobjectArray>(env->CallObjectMethod(method, params_of));
-                if (matches(params, env->CallObjectMethod(method, return_of))) {
-                    return method;
-                }
-            }
-            return nullptr;
-        };
-        const auto is_object_type = [&](jobject type) noexcept {
-            return env->CallBooleanMethod(type, is_primitive) == JNI_FALSE;
-        };
-        const auto param_name = [&](jobjectArray params, jsize index) noexcept {
-            return class_name(env, env->GetObjectArrayElement(params, index), get_name);
-        };
-
-        // ScorePlayerTeam's only field that is neither a Java type nor an enum is its Scoreboard.
-        jobject scoreboard_cls = nullptr;
-        each_field(jni->mappings->cls_score_player_team, [&](jobject, jobject type) noexcept {
-            if (scoreboard_cls == nullptr && is_object_type(type) &&
-                env->CallBooleanMethod(type, is_enum) == JNI_FALSE &&
-                class_name(env, type, get_name).rfind("java.", 0) != 0) {
-                scoreboard_cls = type;
-            }
-        });
-        if (scoreboard_cls == nullptr) {
-            return;
-        }
-        for (jclass cls = env->GetObjectClass(world); cls != nullptr; cls = env->GetSuperclass(cls)) {
-            each_field(cls, [&](jobject field, jobject type) noexcept {
-                if (s_scoreboard.world_scoreboard == nullptr && env->IsSameObject(type, scoreboard_cls)) {
-                    s_scoreboard.world_scoreboard = env->FromReflectedField(field);
-                }
-            });
-        }
-
-        jobject objective_cls = nullptr;
-        jobject in_slot = find_method(scoreboard_cls, [&](jobjectArray params, jobject result) noexcept {
-            if (env->GetArrayLength(params) != 1 || param_name(params, 0) != "int" ||
-                !is_object_type(result) || class_name(env, result, get_name) == "java.lang.String") {
-                return false;
-            }
-            objective_cls = result;
-            return true;
-        });
-        if (in_slot == nullptr) {
-            return;
-        }
-        const std::string objective_name = class_name(env, objective_cls, get_name);
-        jobject score_cls = nullptr;
-        jobject value_of = find_method(scoreboard_cls, [&](jobjectArray params, jobject result) noexcept {
-            if (env->GetArrayLength(params) != 2 || param_name(params, 0) != "java.lang.String" ||
-                param_name(params, 1) != objective_name || !is_object_type(result)) {
-                return false;
-            }
-            score_cls = result;
-            return true;
-        });
-        if (value_of == nullptr) {
-            return;
-        }
-        jobject points = find_method(score_cls, [&](jobjectArray params, jobject result) noexcept {
-            return env->GetArrayLength(params) == 0 && class_name(env, result, get_name) == "int";
-        });
-        // The display name is the last String field of ScoreObjective (the first is its id).
-        each_field(objective_cls, [&](jobject field, jobject type) noexcept {
-            if (class_name(env, type, get_name) == "java.lang.String") {
-                s_scoreboard.objective_display_name = env->FromReflectedField(field);
-            }
-        });
-        if (points == nullptr) {
-            return;
-        }
-        s_scoreboard.objective_in_slot = env->FromReflectedMethod(in_slot);
-        s_scoreboard.value_from_objective = env->FromReflectedMethod(value_of);
-        s_scoreboard.score_points = env->FromReflectedMethod(points);
-        s_scoreboard.usable = s_scoreboard.world_scoreboard != nullptr &&
-                              s_scoreboard.objective_display_name != nullptr;
-    }();
-    if (env->ExceptionCheck() != JNI_FALSE) {
-        env->ExceptionClear();
-        s_scoreboard.usable = false;
-    }
-    env->PopLocalFrame(nullptr);
-}
 
 // Writes "<points> <label>" for `player` into `out`; false when the server shows nothing there.
 bool read_server_score(events::JniContext* jni, jobject world, jobject player, char* out, size_t out_size) noexcept {
-    if (!s_scoreboard.resolved) {
-        resolve_scoreboard_access(jni, world);
-    }
     JNIEnv* env = jni->env;
-    if (!s_scoreboard.usable || env->PushLocalFrame(16) != 0) {
+    if (env->PushLocalFrame(32) != 0) {
         return false;
     }
     bool found = false;
-    jobject scoreboard = env->GetObjectField(world, s_scoreboard.world_scoreboard);
-    jobject objective = (scoreboard != nullptr)
-        ? env->CallObjectMethod(scoreboard, s_scoreboard.objective_in_slot, kBelowNameSlot)
-        : nullptr;
-    if (objective != nullptr && env->ExceptionCheck() == JNI_FALSE) {
-        jstring name = minecraft::entity_get_name(jni, player);
-        jobject score = env->CallObjectMethod(scoreboard, s_scoreboard.value_from_objective, name, objective);
-        if (score != nullptr && env->ExceptionCheck() == JNI_FALSE) {
-            const jint points = env->CallIntMethod(score, s_scoreboard.score_points);
-            auto label = static_cast<jstring>(env->GetObjectField(objective, s_scoreboard.objective_display_name));
-            const char* chars = (label != nullptr) ? env->GetStringUTFChars(label, nullptr) : nullptr;
-            std::snprintf(out, out_size, "%d %s", static_cast<int>(points), chars != nullptr ? chars : "");
-            if (chars != nullptr) {
-                env->ReleaseStringUTFChars(label, chars);
+    [&]() noexcept {
+        const auto method_of = [env](jobject object, const char* const (&method)[2]) noexcept {
+            jmethodID id = env->GetMethodID(env->GetObjectClass(object), method[0], method[1]);
+            if (id == nullptr) {
+                env->ExceptionClear();
             }
-            found = true;
+            return id;
+        };
+
+        const ScoreboardNames* names = nullptr;
+        jmethodID get_scoreboard = nullptr;
+        for (const ScoreboardNames& candidate : kScoreboardNames) {
+            get_scoreboard = method_of(world, candidate.world_scoreboard);
+            if (get_scoreboard != nullptr) {
+                names = &candidate;
+                break;
+            }
         }
-    }
+        if (names == nullptr) {
+            return;
+        }
+        jobject scoreboard = env->CallObjectMethod(world, get_scoreboard);
+        if (scoreboard == nullptr) {
+            return;
+        }
+        jmethodID in_slot = method_of(scoreboard, names->objective_in_slot);
+        jmethodID value_of = method_of(scoreboard, names->value_from_objective);
+        if (in_slot == nullptr || value_of == nullptr) {
+            return;
+        }
+        jobject objective = env->CallObjectMethod(scoreboard, in_slot, kBelowNameSlot);
+        if (objective == nullptr) {
+            return;
+        }
+        jstring name = minecraft::entity_get_name(jni, player);
+        jobject score = env->CallObjectMethod(scoreboard, value_of, name, objective);
+        if (env->ExceptionCheck() != JNI_FALSE || score == nullptr) {
+            return;
+        }
+        jmethodID points_of = method_of(score, names->score_points);
+        jmethodID label_of = method_of(objective, names->objective_label);
+        if (points_of == nullptr || label_of == nullptr) {
+            return;
+        }
+        const jint points = env->CallIntMethod(score, points_of);
+        auto label = static_cast<jstring>(env->CallObjectMethod(objective, label_of));
+        const char* chars = (label != nullptr) ? env->GetStringUTFChars(label, nullptr) : nullptr;
+        std::snprintf(out, out_size, "%d %s", static_cast<int>(points), chars != nullptr ? chars : "");
+        if (chars != nullptr) {
+            env->ReleaseStringUTFChars(label, chars);
+        }
+        found = true;
+    }();
     if (env->ExceptionCheck() != JNI_FALSE) {
         env->ExceptionClear();
         found = false;
@@ -557,7 +458,7 @@ void on_post_living_update(void* raw_event) noexcept {
         return;
     }
 
-    char text_buf[128]{};
+    char text_buf[192]{};
     char ench_buf[8]{};
     EnchantEntry temp_enchants[kMaxParsedEnchants]{};
 

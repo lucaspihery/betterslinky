@@ -150,6 +150,7 @@ set(SLINKY_MODULE_SOURCES
     src/modules/combat/knockback_delay.cpp
     src/modules/combat/knockback_displace.cpp
     src/modules/combat/lag_range.cpp
+    src/modules/combat/more_kb.cpp
     src/modules/combat/piercing.cpp
     src/modules/combat/reach.cpp
     src/modules/combat/sprint_reset.cpp

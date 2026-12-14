@@ -45,6 +45,7 @@
 #include "modules/combat/knockback_displace.hpp"
 #include "modules/combat/lag_range.hpp"
 #include "modules/visual/mod_overlay.hpp"
+#include "modules/combat/more_kb.hpp"
 #include "modules/visual/name_tags.hpp"
 #include "modules/utility/no_hit_delay.hpp"
 #include "modules/visual/no_hurt_cam.hpp"
@@ -120,31 +121,32 @@ events::Module* const* get_module_registry() noexcept {
         get_knockback_displace_module(), // [42] Knockback Displace
         get_lag_range_module(),          // [43] Lag Range
         get_mod_overlay_module(),        // [44] Mod Overlay
-        get_name_tags_module(),          // [45] Name Tags
-        get_no_hit_delay_module(),       // [46] No Hit Delay
-        get_no_hurt_cam_module(),        // [47] No Hurt Cam
-        get_no_item_release_module(),    // [48] No Item Release
-        get_no_jump_delay_module(),      // [49] No Jump Delay
-        get_no_slow_module(),            // [50] No Slow
-        get_notifications_module(),      // [51] Notifications
-        get_no_use_delay_module(),       // [52] No Use Delay
-        get_null_move_module(),          // [53] Null Move
-        get_piercing_module(),           // [54] Piercing
-        get_ping_fix_module(),           // [55] Ping Fix
-        get_player_esp_module(),         // [56] Player ESP
-        get_pointers_module(),           // [57] Pointers
-        get_reach_module(),              // [58] Reach
-        get_refill_module(),             // [59] Refill
-        get_safe_walk_module(),          // [60] Safe Walk
-        get_sprint_module(),             // [61] Sprint
-        get_sprint_reset_module(),       // [62] Sprint Reset
-        get_strafe_module(),             // [63] Strafe
-        get_teams_module(),              // [64] Teams
-        get_timer_module(),              // [65] Timer
-        get_timer_range_module(),        // [66] Timer Range
-        get_trajectories_module(),       // [67] Trajectories
-        get_velocity_module(),           // [68] Velocity
-        get_weapons_module(),            // [69] Weapons
+        get_more_kb_module(),            // [45] More KB
+        get_name_tags_module(),          // [46] Name Tags
+        get_no_hit_delay_module(),       // [47] No Hit Delay
+        get_no_hurt_cam_module(),        // [48] No Hurt Cam
+        get_no_item_release_module(),    // [49] No Item Release
+        get_no_jump_delay_module(),      // [50] No Jump Delay
+        get_no_slow_module(),            // [51] No Slow
+        get_notifications_module(),      // [52] Notifications
+        get_no_use_delay_module(),       // [53] No Use Delay
+        get_null_move_module(),          // [54] Null Move
+        get_piercing_module(),           // [55] Piercing
+        get_ping_fix_module(),           // [56] Ping Fix
+        get_player_esp_module(),         // [57] Player ESP
+        get_pointers_module(),           // [58] Pointers
+        get_reach_module(),              // [59] Reach
+        get_refill_module(),             // [60] Refill
+        get_safe_walk_module(),          // [61] Safe Walk
+        get_sprint_module(),             // [62] Sprint
+        get_sprint_reset_module(),       // [63] Sprint Reset
+        get_strafe_module(),             // [64] Strafe
+        get_teams_module(),              // [65] Teams
+        get_timer_module(),              // [66] Timer
+        get_timer_range_module(),        // [67] Timer Range
+        get_trajectories_module(),       // [68] Trajectories
+        get_velocity_module(),           // [69] Velocity
+        get_weapons_module(),            // [70] Weapons
     };
     return s_registry;
 }
