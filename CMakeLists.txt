@@ -300,3 +300,33 @@ target_link_libraries(slinky_vendor PRIVATE
 if(MINGW)
     target_compile_options(slinky_vendor PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
+
+
+# ============================================================================
+# 5. Injector Executable (etterslinky-inject.exe)
+#    Standalone Win32 DLL injector — no Windows SDK required.
+#    Compatible with clang-cl and MinGW-w64.
+# ============================================================================
+add_executable(betterslinky_inject
+    injector/betterslinky-inject.cpp
+)
+
+set_target_properties(betterslinky_inject PROPERTIES
+    OUTPUT_NAME "betterslinky-inject"
+)
+
+target_compile_definitions(betterslinky_inject PRIVATE
+    WIN32_LEAN_AND_MEAN
+    _CRT_SECURE_NO_WARNINGS
+)
+
+target_link_libraries(betterslinky_inject PRIVATE
+    user32
+    kernel32
+    advapi32
+)
+
+if(MINGW)
+    target_compile_options(betterslinky_inject PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_options(betterslinky_inject PRIVATE -static-libgcc -static-libstdc++)
+endif()
