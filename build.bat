@@ -10,6 +10,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE
 cmake --build build --parallel --target slinky betterslinky_inject || goto :fail
 echo.
 echo OK: %~dp0build\libslinky.dll
+echo OK: %~dp0build\betterslinky-inject.exe
 if not "%~1"=="--no-pause" pause
 exit /b 0
 :fail
