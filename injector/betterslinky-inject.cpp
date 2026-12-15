@@ -171,7 +171,7 @@ static bool acquire_debug_privilege() {
     TOKEN_PRIVILEGES tp = {};
     tp.PrivilegeCount = 1;
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    bool ok = LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid) &&
+    bool ok = LookupPrivilegeValue(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid) &&
               AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) &&
               GetLastError() == ERROR_SUCCESS;
     CloseHandle(tok);
