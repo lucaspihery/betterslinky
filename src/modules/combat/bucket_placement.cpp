@@ -9,6 +9,7 @@
 #include "minecraft/game_helpers.hpp"
 #include "minecraft/mc_wrappers.hpp"
 #include "modules/module_interop.hpp"
+#include "modules/world/ghost_hand.hpp"
 
 namespace slinky::modules {
 
@@ -16,6 +17,8 @@ namespace {
 
 constexpr int32_t kItemLavaBucket = 327;
 constexpr int32_t kItemBucket = 325;
+
+bool s_ghost_hand_was_enabled = false;
 
 enum class PlaceState : int32_t {
     Idle = 0,
@@ -139,6 +142,24 @@ bool is_target_valid(events::GameContext* ctx, jobject target) noexcept {
     return true;
 }
 
+void enable_ghost_hand(events::GameContext* ctx) noexcept {
+    if (!s_mod.use_ghost_hand.value) return;
+    events::Module* gh = get_ghost_hand_module();
+    s_ghost_hand_was_enabled = gh->enabled;
+    if (!gh->enabled) {
+        ctx->module_manager->request_set_enabled(gh, true);
+    }
+}
+
+void restore_ghost_hand(events::GameContext* ctx) noexcept {
+    if (!s_mod.use_ghost_hand.value) return;
+    events::Module* gh = get_ghost_hand_module();
+    if (!s_ghost_hand_was_enabled && gh->enabled) {
+        ctx->module_manager->request_set_enabled(gh, false);
+    }
+    s_ghost_hand_was_enabled = false;
+}
+
 void reset_state() noexcept {
     s_state = PlaceState::Idle;
     s_saved_slot = -1;
@@ -188,6 +209,8 @@ void on_post_attack_or_use_entity(void* raw_event) noexcept {
     s_saved_slot = mc::inv_player_get_current_item(jni, inv);
     s_bucket_slot = lava_slot;
 
+    enable_ghost_hand(ctx);
+
     if (s_saved_slot == lava_slot) {
         s_state = PlaceState::PlaceLava;
     } else {
@@ -205,6 +228,7 @@ void on_game_tick(void* raw_event) noexcept {
 
     if (s_state == PlaceState::Idle) return;
     if (!ctx->in_game_focus) {
+        restore_ghost_hand(ctx);
         mc::release_hotbar_lock(&s_mod.base);
         reset_state();
         return;
@@ -269,6 +293,7 @@ void on_game_tick(void* raw_event) noexcept {
         }
 
         case PlaceState::SwitchBack: {
+            restore_ghost_hand(ctx);
             if (s_saved_slot != -1) {
                 jobject inv = mc::player_get_inventory(jni, ctx->local_player);
                 mc::inv_player_set_current_item(jni, inv, s_saved_slot);
@@ -288,6 +313,7 @@ void on_module_state_changed(void* raw_event) noexcept {
     auto* ev = static_cast<events::ModuleStateChangedEvent*>(raw_event);
     if (ev->module == &s_mod.base && !ev->enabled) {
         if (s_state != PlaceState::Idle) {
+            restore_ghost_hand(ev->ctx);
             mc::release_hotbar_lock(&s_mod.base);
             reset_state();
         }
