@@ -26,27 +26,27 @@ constexpr float kWaterSettleAngle = 1.5f;
 
 bool s_ghost_hand_was_enabled = false;
 
-// Lazily resolved Entity.fire field
-jfieldID s_fid_entity_fire = nullptr;
-bool s_fire_field_resolved = false;
+// Lazily resolved Entity.isBurning() method
+jmethodID s_mid_entity_is_burning = nullptr;
+bool s_is_burning_resolved = false;
 
-jfieldID resolve_fire_field(JNIEnv* env, jclass cls_entity) noexcept {
-    static const char* const names[] = {"fire", "field_70151_c"};
+jmethodID resolve_is_burning_method(JNIEnv* env, jclass cls_entity) noexcept {
+    static const char* const names[] = {"isBurning", "func_70027_ad", "ag", "ae"};
     for (const char* name : names) {
-        jfieldID fid = env->GetFieldID(cls_entity, name, "I");
-        if (fid != nullptr) return fid;
+        jmethodID mid = env->GetMethodID(cls_entity, name, "()Z");
+        if (mid != nullptr) return mid;
         env->ExceptionClear();
     }
     return nullptr;
 }
 
 bool entity_is_burning(events::JniContext* jni, jobject entity) noexcept {
-    if (!s_fire_field_resolved) {
-        s_fid_entity_fire = resolve_fire_field(jni->env, jni->mappings->cls_entity);
-        s_fire_field_resolved = true;
+    if (!s_is_burning_resolved) {
+        s_mid_entity_is_burning = resolve_is_burning_method(jni->env, jni->mappings->cls_entity);
+        s_is_burning_resolved = true;
     }
-    if (s_fid_entity_fire == nullptr) return false;
-    return jni->env->GetIntField(entity, s_fid_entity_fire) > 0;
+    if (s_mid_entity_is_burning == nullptr) return false;
+    return jni->env->CallBooleanMethod(entity, s_mid_entity_is_burning) != JNI_FALSE;
 }
 
 // Lava sequence states
