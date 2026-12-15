@@ -72,7 +72,7 @@ struct KnockbackDisplaceModule {
     config::BoolSetting show_indicator{{}, "Show direction indicator", true, true};
     config::ColorSetting indicator_color{"Color", {0.99f, 0.2f, 0.2f}, {0.99f, 0.2f, 0.2f}};
     config::FloatSetting indicator_line_width{{}, "Line width", "%0.0f px", 1.0f, 0.0f, 1.0f, 4.0f, 2.0f, 2.0f};
-    config::FloatSetting indicator_length{{}, "Length", "%.1f blocks", 0.1f, 0.0f, 1.0f, 5.0f, 3.0f, 3.0f};
+    config::FloatSetting indicator_length{{}, "Length", "%.1f blocks", 0.1f, 0.0f, 0.5f, 3.0f, 1.5f, 1.5f};
 
     KnockbackDisplaceModule() noexcept {
         base.name = "Knockback Displace";
