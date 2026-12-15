@@ -25,6 +25,7 @@ constexpr const char* kDirectionOptions[] = {
     "Random",
     "Strafe",
     "Strafe (inverted)",
+    "Auto",
 };
 
 std::atomic<bool> s_hold_outbound{false};
@@ -60,7 +61,9 @@ struct KnockbackDisplaceModule {
     config::BoolSetting require_weapon{{}, "Holding weapon", false, false};
     config::BoolSetting require_kb_enchant{{}, "Knockback enchantment", false, false};
     config::BoolSetting require_facing_away{{}, "Target facing away", false, false};
-    config::ModeSetting direction{{}, "Direction", 5, 0, kDirectionOptions, 0, 0, false};
+    config::ModeSetting direction{{}, "Direction", 6, 0, kDirectionOptions, 0, 0, false};
+    config::FloatSetting auto_scan_radius{{}, "Scan radius", "%.0f blocks", 1.0f, 0.0f, 3.0f, 8.0f, 4.0f, 4.0f};
+    config::FloatSetting auto_void_depth{{}, "Void depth", "%.0f blocks", 1.0f, 0.0f, 3.0f, 10.0f, 4.0f, 4.0f};
     config::BoolSetting hide_rotation{{}, "Hide rotation from players", false, false};
     config::BoolSetting use_last_strafe{{}, "Use last strafe direction", false, false};
 
@@ -113,6 +116,63 @@ int32_t choose_displace_direction_sign() noexcept {
         default:
             return 0;
     }
+}
+
+bool find_auto_displace_yaw(events::GameContext* ctx, jobject target_entity, float* out_yaw) noexcept {
+    const math::Vec3d target_pos = mc::entity_get_position(ctx->jni, target_entity);
+    const int32_t target_bx = static_cast<int32_t>(std::floor(target_pos.x));
+    const int32_t target_by = static_cast<int32_t>(std::floor(target_pos.y));
+    const int32_t target_bz = static_cast<int32_t>(std::floor(target_pos.z));
+
+    const int32_t scan_r = static_cast<int32_t>(s_mod.auto_scan_radius.value);
+    const int32_t depth = static_cast<int32_t>(s_mod.auto_void_depth.value);
+
+    float best_yaw = 0.0f;
+    double best_dist_sq = 1e18;
+    bool found = false;
+
+    jobject mutable_pos = mc::block_pos_new(ctx->jni, 0, 0, 0);
+    if (mutable_pos == nullptr) {
+        return false;
+    }
+
+    constexpr double kRad2Deg = 180.0 / 3.14159265358979323846;
+
+    for (int32_t dx = -scan_r; dx <= scan_r; ++dx) {
+        for (int32_t dz = -scan_r; dz <= scan_r; ++dz) {
+            if (dx == 0 && dz == 0) {
+                continue;
+            }
+
+            const int32_t bx = target_bx + dx;
+            const int32_t bz = target_bz + dz;
+
+            bool has_ground = false;
+            for (int32_t dy = 0; dy >= -depth; --dy) {
+                jobject block = mc::world_get_block_mutable_pos(
+                    ctx->jni, ctx->world, mutable_pos, bx, target_by + dy, bz);
+                if (block != nullptr && mc::block_get_id(ctx->jni, block) != 0) {
+                    has_ground = true;
+                    break;
+                }
+            }
+
+            if (!has_ground) {
+                const double dist_sq = static_cast<double>(dx * dx + dz * dz);
+                if (dist_sq < best_dist_sq) {
+                    best_dist_sq = dist_sq;
+                    const double angle = std::atan2(static_cast<double>(-dx), static_cast<double>(dz));
+                    best_yaw = static_cast<float>(angle * kRad2Deg);
+                    found = true;
+                }
+            }
+        }
+    }
+
+    if (found) {
+        *out_yaw = best_yaw;
+    }
+    return found;
 }
 
 // sub_18006C360
@@ -178,16 +238,28 @@ void on_pre_attack_or_use_entity(void* event) noexcept {
         return;
     }
 
-    const int32_t dir_sign = choose_displace_direction_sign();
-    if (dir_sign == 0 || !mc::try_claim_aim_priority(200u)) {
-        return;
+    float yaw_delta = 0.0f;
+    if (s_mod.direction.value == 5) {
+        float auto_yaw = 0.0f;
+        if (!find_auto_displace_yaw(ctx, target_mp, &auto_yaw)) {
+            return;
+        }
+        if (!mc::try_claim_aim_priority(200u)) {
+            return;
+        }
+        yaw_delta = math::wrap_degrees_180(auto_yaw - s_saved_rotation.x);
+    } else {
+        const int32_t dir_sign = choose_displace_direction_sign();
+        if (dir_sign == 0 || !mc::try_claim_aim_priority(200u)) {
+            return;
+        }
+        yaw_delta = (s_mod.angle.value - random::uniform_range({0.0f, 10.0f})) * static_cast<float>(dir_sign);
     }
 
     mc::update_rotation_spoof_state(ctx, true, false, false, s_saved_rotation);
     s_displacing_this_tick = true;
 
     const bool positive_pitch = random::roll_chance(0.5f);
-    const float yaw_delta = (s_mod.angle.value - random::uniform_range({0.0f, 10.0f})) * static_cast<float>(dir_sign);
     float pitch_delta = random::uniform_range({10.0f, 20.0f});
     if (!positive_pitch) {
         pitch_delta = -pitch_delta;
@@ -339,8 +411,14 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     if (static_cast<uint32_t>(s_mod.direction.value - 3) <= 1u) {
         s_mod.use_last_strafe.render(gui, renderer);
     }
+    if (s_mod.direction.value == 5) {
+        s_mod.auto_scan_radius.render(gui, renderer);
+        s_mod.auto_void_depth.render(gui, renderer);
+    }
     s_mod.cooldown.render(gui, renderer);
-    s_mod.angle.render(gui, renderer);
+    if (s_mod.direction.value != 5) {
+        s_mod.angle.render(gui, renderer);
+    }
     s_mod.hide_rotation.render(gui, renderer);
 
     gui::widgets::render_section_header(gui, renderer, "Indicator");
@@ -363,6 +441,8 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_mod.direction.visit(ar, "direction");
     s_mod.use_last_strafe.visit(ar, "use_last_strafe");
     s_mod.angle.visit(ar, "angle");
+    s_mod.auto_scan_radius.visit(ar, "auto_scan_radius");
+    s_mod.auto_void_depth.visit(ar, "auto_void_depth");
     s_mod.cooldown.visit(ar, "cooldown");
     s_mod.hide_rotation.visit(ar, "hide_rotation");
     s_mod.require_no_kb.visit(ar, "require_no_kb");
@@ -377,6 +457,9 @@ void visit_config(config::ConfigArchive* ar) noexcept {
 
 // sub_18006C950
 int format_hud_tag(char* out_buf) noexcept {
+    if (s_mod.direction.value == 5) {
+        return std::snprintf(out_buf, 32, "Auto");
+    }
     return std::snprintf(out_buf, 32, "%.0f\xC2\xB0", static_cast<double>(s_mod.angle.value));
 }
 
