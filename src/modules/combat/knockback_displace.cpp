@@ -363,7 +363,7 @@ void on_render_world_3d(void* event) noexcept {
     const double length = static_cast<double>(s_mod.indicator_length.value);
     const double elapsed = time::now_seconds() - s_indicator_spawn_time;
     const float fade_t = static_cast<float>(s_indicator_fade_ticks) / 20.0f;
-    const float alpha = fade_t * fade_t;
+    const float alpha = 0.3f + 0.7f * fade_t;
     const math::Color3f col = s_mod.indicator_color.value;
 
     const float scale_bounce = 1.0f + 0.3f * std::fmax(0.0f, 1.0f - static_cast<float>(elapsed * 5.0));
@@ -394,8 +394,8 @@ void on_render_world_3d(void* event) noexcept {
     for (int32_t i = 0; i < kShaftSegments; ++i) {
         const float t0 = static_cast<float>(i) / static_cast<float>(kShaftSegments);
         const float t1 = static_cast<float>(i + 1) / static_cast<float>(kShaftSegments);
-        const float a0 = alpha * (0.15f + 0.85f * t0);
-        const float a1 = alpha * (0.15f + 0.85f * t1);
+        const float a0 = alpha * (0.4f + 0.6f * t0);
+        const float a1 = alpha * (0.4f + 0.6f * t1);
         glColor4f(col.r, col.g, col.b, a0);
         glVertex3f(math::lerpf(x0, x1, t0), y0, math::lerpf(z0, z1, t0));
         glColor4f(col.r, col.g, col.b, a1);
@@ -404,7 +404,7 @@ void on_render_world_3d(void* event) noexcept {
     glEnd();
 
     constexpr float kArrowLen = 0.5f;
-    constexpr float kArrowWidth = 0.22f;
+    constexpr float kArrowWidth = 0.38f;
     const float arrow_scale = scale_bounce;
     const float tip_x = x1;
     const float tip_z = z1;
@@ -418,7 +418,7 @@ void on_render_world_3d(void* event) noexcept {
     glBegin(GL_TRIANGLES);
     glColor4f(col.r, col.g, col.b, alpha);
     glVertex3f(tip_x, y1, tip_z);
-    glColor4f(col.r, col.g, col.b, alpha * 0.5f);
+    glColor4f(col.r, col.g, col.b, alpha * 0.7f);
     glVertex3f(left_x, y1, left_z);
     glVertex3f(right_x, y1, right_z);
     glEnd();
@@ -432,17 +432,17 @@ void on_render_world_3d(void* event) noexcept {
 
     constexpr int32_t kChevronCount = 3;
     constexpr float kChevronSpacing = 0.25f;
-    constexpr float kChevronWidth = 0.12f;
+    constexpr float kChevronWidth = 0.22f;
     const float anim_offset = static_cast<float>(std::fmod(elapsed * 2.0, 1.0)) * kChevronSpacing;
 
-    glLineWidth(s_mod.indicator_line_width.value * 0.75f);
+    glLineWidth(s_mod.indicator_line_width.value * 1.25f);
     glBegin(GL_LINES);
     for (int32_t c = 0; c < kChevronCount; ++c) {
         const float pos_along = 0.2f + static_cast<float>(c) * kChevronSpacing + anim_offset;
         if (pos_along > 0.85f) {
             continue;
         }
-        const float chev_alpha = alpha * (0.3f + 0.5f * pos_along) *
+        const float chev_alpha = alpha * (0.5f + 0.5f * pos_along) *
             (1.0f - std::fmax(0.0f, (pos_along - 0.7f) / 0.15f));
         const float cx = math::lerpf(x0, x1, pos_along);
         const float cz = math::lerpf(z0, z1, pos_along);
