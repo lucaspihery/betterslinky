@@ -14,6 +14,7 @@
 #include "modules/module_interop.hpp"
 #include "util/math.hpp"
 #include "util/random.hpp"
+#include "util/time.hpp"
 
 namespace slinky::modules {
 
@@ -42,6 +43,7 @@ uint32_t s_indicator_fade_ticks = 0;
 math::Vec3d s_indicator_target_pos{};
 math::Vec3d s_indicator_target_prev_pos{};
 float s_indicator_displaced_yaw = 0.0f;
+double s_indicator_spawn_time = 0.0;
 
 void on_outgoing_packet(void* event) noexcept;
 void on_rotation_spoof_query(void* event) noexcept;
@@ -70,7 +72,7 @@ struct KnockbackDisplaceModule {
     config::BoolSetting show_indicator{{}, "Show direction indicator", true, true};
     config::ColorSetting indicator_color{"Color", {0.99f, 0.2f, 0.2f}, {0.99f, 0.2f, 0.2f}};
     config::FloatSetting indicator_line_width{{}, "Line width", "%0.0f px", 1.0f, 0.0f, 1.0f, 4.0f, 2.0f, 2.0f};
-    config::FloatSetting indicator_length{{}, "Length", "%.1f blocks", 0.1f, 0.0f, 1.0f, 5.0f, 3.0f, 3.0f};
+    config::FloatSetting indicator_length{{}, "Length", "%.1f blocks", 0.1f, 0.0f, 0.5f, 3.0f, 1.5f, 1.5f};
 
     KnockbackDisplaceModule() noexcept {
         base.name = "Knockback Displace";
@@ -273,6 +275,7 @@ void on_pre_attack_or_use_entity(void* event) noexcept {
         s_indicator_target_pos = mc::entity_get_position(ctx->jni, target_mp);
         s_indicator_displaced_yaw = s_saved_rotation.x + yaw_delta;
         s_indicator_fade_ticks = 20;
+        s_indicator_spawn_time = time::now_seconds();
         s_render_indicator = true;
     }
 
@@ -354,19 +357,31 @@ void on_render_world_3d(void* event) noexcept {
     const double yaw_rad = static_cast<double>(s_indicator_displaced_yaw) * kDeg2Rad;
     const double dir_x = -std::sin(yaw_rad);
     const double dir_z = std::cos(yaw_rad);
+    const double perp_x = dir_z;
+    const double perp_z = -dir_x;
 
     const double length = static_cast<double>(s_mod.indicator_length.value);
-    const float alpha = static_cast<float>(s_indicator_fade_ticks) / 20.0f;
+    const double elapsed = time::now_seconds() - s_indicator_spawn_time;
+    const float fade_t = static_cast<float>(s_indicator_fade_ticks) / 20.0f;
+    const float alpha = 0.3f + 0.7f * fade_t;
     const math::Color3f col = s_mod.indicator_color.value;
+
+    const float scale_bounce = 1.0f + 0.3f * std::fmax(0.0f, 1.0f - static_cast<float>(elapsed * 5.0));
 
     const float x0 = static_cast<float>(rel.x);
     const float y0 = static_cast<float>(rel.y + 0.5);
     const float z0 = static_cast<float>(rel.z);
-    const float x1 = static_cast<float>(rel.x + dir_x * length);
+    const float x1 = static_cast<float>(rel.x + dir_x * length * static_cast<double>(scale_bounce));
     const float y1 = y0;
-    const float z1 = static_cast<float>(rel.z + dir_z * length);
+    const float z1 = static_cast<float>(rel.z + dir_z * length * static_cast<double>(scale_bounce));
 
-    glLineWidth(s_mod.indicator_line_width.value);
+    const float anim_progress = std::fmin(1.0f, static_cast<float>(elapsed * 4.0));
+    const float ease_progress = 1.0f - (1.0f - anim_progress) * (1.0f - anim_progress);
+
+    const float draw_x1 = math::lerpf(x0, x1, ease_progress);
+    const float draw_z1 = math::lerpf(z0, z1, ease_progress);
+
+    glLineWidth(s_mod.indicator_line_width.value * 2.5f);
     if (ev->is_hand_pass) {
         mc::gl_state_disable_texture_2d(ctx->jni);
         mc::gl_state_enable_blend(ctx->jni);
@@ -378,32 +393,84 @@ void on_render_world_3d(void* event) noexcept {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDisable(GL_DEPTH_TEST);
     }
+    glEnable(GL_LINE_SMOOTH);
 
+    constexpr int32_t kShaftSegments = 8;
     glBegin(GL_LINES);
-    glColor4f(col.r, col.g, col.b, alpha);
-    glVertex3f(x0, y0, z0);
-    glVertex3f(x1, y1, z1);
+    for (int32_t i = 0; i < kShaftSegments; ++i) {
+        const float t0 = static_cast<float>(i) / static_cast<float>(kShaftSegments);
+        const float t1 = static_cast<float>(i + 1) / static_cast<float>(kShaftSegments);
+        const float a0 = alpha * (0.4f + 0.6f * t0);
+        const float a1 = alpha * (0.4f + 0.6f * t1);
+        glColor4f(col.r, col.g, col.b, a0);
+        glVertex3f(math::lerpf(x0, draw_x1, t0), y0, math::lerpf(z0, draw_z1, t0));
+        glColor4f(col.r, col.g, col.b, a1);
+        glVertex3f(math::lerpf(x0, draw_x1, t1), y0, math::lerpf(z0, draw_z1, t1));
+    }
     glEnd();
 
-    constexpr float kArrowLen = 0.4f;
-    constexpr float kArrowAngle = 25.0f;
-    const double arrow_angle_rad = kArrowAngle * kDeg2Rad;
-    const double cos_a = std::cos(arrow_angle_rad);
-    const double sin_a = std::sin(arrow_angle_rad);
+    constexpr float kArrowLen = 0.25f;
+    constexpr float kArrowWidth = 0.15f;
+    const float arrow_scale = scale_bounce;
+    const float tip_x = draw_x1;
+    const float tip_z = draw_z1;
+    const float base_x = draw_x1 - static_cast<float>(dir_x * kArrowLen * arrow_scale);
+    const float base_z = draw_z1 - static_cast<float>(dir_z * kArrowLen * arrow_scale);
+    const float left_x = base_x + static_cast<float>(perp_x * kArrowWidth * arrow_scale);
+    const float left_z = base_z + static_cast<float>(perp_z * kArrowWidth * arrow_scale);
+    const float right_x = base_x - static_cast<float>(perp_x * kArrowWidth * arrow_scale);
+    const float right_z = base_z - static_cast<float>(perp_z * kArrowWidth * arrow_scale);
 
-    const double left_x = -(dir_x * cos_a - dir_z * sin_a);
-    const double left_z = -(dir_z * cos_a + dir_x * sin_a);
-    const double right_x = -(dir_x * cos_a + dir_z * sin_a);
-    const double right_z = -(dir_z * cos_a - dir_x * sin_a);
-
-    glBegin(GL_LINES);
+    glBegin(GL_TRIANGLES);
     glColor4f(col.r, col.g, col.b, alpha);
-    glVertex3f(x1, y1, z1);
-    glVertex3f(x1 + static_cast<float>(left_x * kArrowLen), y1, z1 + static_cast<float>(left_z * kArrowLen));
-    glVertex3f(x1, y1, z1);
-    glVertex3f(x1 + static_cast<float>(right_x * kArrowLen), y1, z1 + static_cast<float>(right_z * kArrowLen));
+    glVertex3f(tip_x, y1, tip_z);
+    glColor4f(col.r, col.g, col.b, alpha * 0.7f);
+    glVertex3f(left_x, y1, left_z);
+    glVertex3f(right_x, y1, right_z);
     glEnd();
 
+    glBegin(GL_LINE_LOOP);
+    glColor4f(col.r, col.g, col.b, alpha);
+    glVertex3f(tip_x, y1, tip_z);
+    glVertex3f(left_x, y1, left_z);
+    glVertex3f(right_x, y1, right_z);
+    glEnd();
+
+    constexpr int32_t kChevronCount = 3;
+    constexpr float kChevronSpacing = 0.25f;
+    constexpr float kChevronWidth = 0.22f;
+    const float anim_offset = static_cast<float>(std::fmod(elapsed * 2.0, 1.0)) * kChevronSpacing;
+
+    glLineWidth(s_mod.indicator_line_width.value * 1.25f);
+    glBegin(GL_LINES);
+    for (int32_t c = 0; c < kChevronCount; ++c) {
+        const float pos_along = 0.2f + static_cast<float>(c) * kChevronSpacing + anim_offset;
+        if (pos_along > 0.85f) {
+            continue;
+        }
+        const float chev_alpha = alpha * (0.5f + 0.5f * pos_along) *
+            (1.0f - std::fmax(0.0f, (pos_along - 0.7f) / 0.15f));
+        if (pos_along > ease_progress) {
+            continue;
+        }
+        const float cx = math::lerpf(x0, draw_x1, pos_along / ease_progress);
+        const float cz = math::lerpf(z0, draw_z1, pos_along / ease_progress);
+        const float fwd_x = cx + static_cast<float>(dir_x * 0.1);
+        const float fwd_z = cz + static_cast<float>(dir_z * 0.1);
+        const float cl_x = cx + static_cast<float>(perp_x * kChevronWidth);
+        const float cl_z = cz + static_cast<float>(perp_z * kChevronWidth);
+        const float cr_x = cx - static_cast<float>(perp_x * kChevronWidth);
+        const float cr_z = cz - static_cast<float>(perp_z * kChevronWidth);
+
+        glColor4f(col.r, col.g, col.b, chev_alpha);
+        glVertex3f(cl_x, y0, cl_z);
+        glVertex3f(fwd_x, y0, fwd_z);
+        glVertex3f(fwd_x, y0, fwd_z);
+        glVertex3f(cr_x, y0, cr_z);
+    }
+    glEnd();
+
+    glDisable(GL_LINE_SMOOTH);
     if (ev->is_hand_pass) {
         mc::gl_state_enable_depth(ctx->jni);
         mc::gl_state_disable_blend(ctx->jni);
