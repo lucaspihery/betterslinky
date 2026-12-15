@@ -1,5 +1,6 @@
 #include "modules/combat/bucket_placement.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 
@@ -10,6 +11,7 @@
 #include "minecraft/mc_wrappers.hpp"
 #include "modules/module_interop.hpp"
 #include "modules/world/ghost_hand.hpp"
+#include "util/math.hpp"
 
 namespace slinky::modules {
 
@@ -18,30 +20,33 @@ namespace {
 constexpr int32_t kItemLavaBucket = 327;
 constexpr int32_t kItemWaterBucket = 326;
 constexpr int32_t kItemBucket = 325;
+constexpr double kWaterPlaceReach = 4.5;
+constexpr uint32_t kWaterAimPriority = 800;
+constexpr float kWaterSettleAngle = 1.5f;
 
 bool s_ghost_hand_was_enabled = false;
 
-// Lazily resolved Entity.fire field
-jfieldID s_fid_entity_fire = nullptr;
-bool s_fire_field_resolved = false;
+// Lazily resolved Entity.isBurning() method
+jmethodID s_mid_entity_is_burning = nullptr;
+bool s_is_burning_resolved = false;
 
-jfieldID resolve_fire_field(JNIEnv* env, jclass cls_entity) noexcept {
-    static const char* const names[] = {"fire", "field_70151_c"};
+jmethodID resolve_is_burning_method(JNIEnv* env, jclass cls_entity) noexcept {
+    static const char* const names[] = {"isBurning", "func_70027_ad", "ag", "ae"};
     for (const char* name : names) {
-        jfieldID fid = env->GetFieldID(cls_entity, name, "I");
-        if (fid != nullptr) return fid;
+        jmethodID mid = env->GetMethodID(cls_entity, name, "()Z");
+        if (mid != nullptr) return mid;
         env->ExceptionClear();
     }
     return nullptr;
 }
 
 bool entity_is_burning(events::JniContext* jni, jobject entity) noexcept {
-    if (!s_fire_field_resolved) {
-        s_fid_entity_fire = resolve_fire_field(jni->env, jni->mappings->cls_entity);
-        s_fire_field_resolved = true;
+    if (!s_is_burning_resolved) {
+        s_mid_entity_is_burning = resolve_is_burning_method(jni->env, jni->mappings->cls_entity);
+        s_is_burning_resolved = true;
     }
-    if (s_fid_entity_fire == nullptr) return false;
-    return jni->env->GetIntField(entity, s_fid_entity_fire) > 0;
+    if (s_mid_entity_is_burning == nullptr) return false;
+    return jni->env->CallBooleanMethod(entity, s_mid_entity_is_burning) != JNI_FALSE;
 }
 
 // Lava sequence states
@@ -58,11 +63,25 @@ enum class LavaState : int32_t {
 enum class WaterState : int32_t {
     Idle = 0,
     SwitchToBucket = 1,
-    PlaceWater = 2,
+    AimPlace = 2,
     WaitRetrieve = 3,
-    RetrieveWater = 4,
-    SwitchBack = 5,
+    SwitchToEmpty = 4,
+    AimRetrieve = 5,
+    SwitchBack = 6,
 };
+
+const char* water_state_name(WaterState s) noexcept {
+    switch (s) {
+        case WaterState::Idle: return "Idle";
+        case WaterState::SwitchToBucket: return "Switch";
+        case WaterState::AimPlace: return "AimPlace";
+        case WaterState::WaitRetrieve: return "Wait";
+        case WaterState::SwitchToEmpty: return "SwEmpty";
+        case WaterState::AimRetrieve: return "AimRetr";
+        case WaterState::SwitchBack: return "SwBack";
+        default: return "?";
+    }
+}
 
 LavaState s_lava_state = LavaState::Idle;
 int32_t s_lava_saved_slot = -1;
@@ -78,8 +97,16 @@ int32_t s_water_retrieve_ticks = 0;
 int32_t s_water_cooldown_ticks = 0;
 int32_t s_water_step_delay = 0;
 
+// Rotation spoof state for water placement
+bool s_water_spoof_active = false;
+bool s_water_armed = false;
+mc::Vec3i s_water_target_block{0, 0, 0};
+mc::Vec3i s_water_place_block{0, 0, 0};
+
 void on_post_attack_or_use_entity(void* event) noexcept;
 void on_game_tick(void* event) noexcept;
+void on_post_living_update(void* event) noexcept;
+void on_rotation_spoof_query(void* event) noexcept;
 void on_module_state_changed(void* event) noexcept;
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept;
 void visit_config(config::ConfigArchive* archive) noexcept;
@@ -98,6 +125,7 @@ struct BucketPlacementModule {
     config::BoolSetting require_not_burning{{}, "Target not burning", true, true};
     config::BoolSetting use_ghost_hand{{}, "Ghost Hand", true, true};
     config::BoolSetting anti_self{{}, "Anti self", true, true};
+    config::BoolSetting debug_water{{}, "Debug Water", true, false};
 
     BucketPlacementModule() noexcept {
         base.name = "Bucket Placement";
@@ -109,6 +137,8 @@ struct BucketPlacementModule {
         base.hold_mode = false;
         base.events[events::kEventPostAttackOrUseEntity] = {&on_post_attack_or_use_entity, 0, 0};
         base.events[events::kEventGameTick] = {&on_game_tick, 0, 0};
+        base.events[events::kEventPostLivingUpdate] = {&on_post_living_update, -800, 0};
+        base.events[events::kEventRotationSpoofQuery] = {&on_rotation_spoof_query, -800, 0};
         base.events[events::kEventModuleStateChanged] = {&on_module_state_changed, 0, 0};
         base.render_settings = &render_settings;
         base.visit_config = &visit_config;
@@ -193,6 +223,8 @@ void reset_water_state() noexcept {
     s_water_bucket_slot = -1;
     s_water_retrieve_ticks = 0;
     s_water_step_delay = 0;
+    s_water_spoof_active = false;
+    s_water_armed = false;
 }
 
 void press_use_item(events::JniContext* jni, jobject minecraft) noexcept {
@@ -321,7 +353,7 @@ void tick_lava(events::GameContext* ctx) noexcept {
     }
 }
 
-// --- Water self-extinguish trigger + state machine tick ---
+// --- Water self-extinguish trigger ---
 
 void try_start_water(events::GameContext* ctx) noexcept {
     if (!s_mod.enable_water.value) return;
@@ -330,32 +362,73 @@ void try_start_water(events::GameContext* ctx) noexcept {
     if (s_lava_state != LavaState::Idle) return;
 
     events::JniContext* jni = ctx->jni;
+    const bool dbg = s_mod.debug_water.value;
 
-    if (!entity_is_burning(jni, ctx->local_player)) return;
+    const bool burning = entity_is_burning(jni, ctx->local_player);
+    const bool on_ground = mc::entity_is_on_ground(jni, ctx->local_player);
 
-    if (!mc::entity_is_on_ground(jni, ctx->local_player)) return;
+    if (!burning) {
+        return;
+    }
+
+    if (!on_ground) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water] burning but NOT on ground, skip");
+        return;
+    }
 
     const int32_t water_slot = find_item_slot(jni, ctx->local_player, kItemWaterBucket);
-    if (water_slot == -1) return;
+    if (water_slot == -1) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water] burning+ground but no water bucket");
+        return;
+    }
 
-    if (!mc::try_acquire_hotbar_lock(&s_mod.base)) return;
+    const math::Vec3d pos = mc::entity_get_position(jni, ctx->local_player);
+    const int32_t bx = static_cast<int32_t>(std::floor(pos.x));
+    const int32_t by = static_cast<int32_t>(std::floor(pos.y)) - 1;
+    const int32_t bz = static_cast<int32_t>(std::floor(pos.z));
+
+    jobject block_below = mc::world_get_block(jni, ctx->world, bx, by, bz);
+    if (block_below == nullptr) return;
+    const int32_t block_id = mc::block_get_id(jni, block_below);
+    if (block_id == 0) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water] block below (%d,%d,%d) is air", bx, by, bz);
+        return;
+    }
+
+    if (!mc::try_acquire_hotbar_lock(&s_mod.base)) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water] hotbar lock denied");
+        return;
+    }
 
     jobject inv = mc::player_get_inventory(jni, ctx->local_player);
     s_water_saved_slot = mc::inv_player_get_current_item(jni, inv);
     s_water_bucket_slot = water_slot;
 
+    s_water_target_block = {bx, by, bz};
+    s_water_place_block = {bx, by + 1, bz};
+
+    if (dbg) {
+        mc::print_client_chat(jni,
+            "\xC2\xA7" "a[Water] START pos=(%.1f,%.1f,%.1f) target=(%d,%d,%d) blkId=%d slot=%d",
+            pos.x, pos.y, pos.z, bx, by, bz, block_id, water_slot);
+    }
+
     if (s_water_saved_slot == water_slot) {
-        s_water_state = WaterState::PlaceWater;
+        s_water_state = WaterState::AimPlace;
     } else {
         s_water_state = WaterState::SwitchToBucket;
     }
 }
 
-void tick_water(events::GameContext* ctx) noexcept {
+// --- Water aim + click via rotation spoof (in on_post_living_update) ---
+
+void tick_water_aim(events::GameContext* ctx) noexcept {
     events::JniContext* jni = ctx->jni;
+    const bool dbg = s_mod.debug_water.value;
 
     if (s_water_step_delay > 0) {
         --s_water_step_delay;
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "7[Water/aim] delay=%d state=%s", s_water_step_delay, water_state_name(s_water_state));
         return;
     }
 
@@ -363,15 +436,52 @@ void tick_water(events::GameContext* ctx) noexcept {
         case WaterState::SwitchToBucket: {
             jobject inv = mc::player_get_inventory(jni, ctx->local_player);
             mc::inv_player_set_current_item(jni, inv, s_water_bucket_slot);
-            s_water_state = WaterState::PlaceWater;
+            s_water_state = WaterState::AimPlace;
             s_water_step_delay = 1;
+            if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water/aim] switched to slot %d, next=AimPlace", s_water_bucket_slot);
             break;
         }
 
-        case WaterState::PlaceWater: {
-            press_use_item(jni, ctx->minecraft);
-            s_water_retrieve_ticks = static_cast<int32_t>(s_mod.retrieve_delay.value);
-            s_water_state = WaterState::WaitRetrieve;
+        case WaterState::AimPlace: {
+            if (!mc::try_claim_aim_priority(kWaterAimPriority)) {
+                if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] AimPlace: priority denied");
+                return;
+            }
+
+            const math::Vec3d eye_pos = mc::vec3_to_vec3d(
+                jni, mc::living_get_position_eyes(jni, ctx->local_player));
+            const math::Vec2f cur_rot = math::vec2_add(
+                mc::entity_get_rotation(jni, ctx->local_player),
+                mc::get_pending_aim_rotation_delta());
+
+            const double aim_x = static_cast<double>(s_water_target_block.x) + 0.5;
+            const double aim_y = static_cast<double>(s_water_target_block.y) + 1.0 - 0.02;
+            const double aim_z = static_cast<double>(s_water_target_block.z) + 0.5;
+            const math::Vec3d aim_point = math::make_vec3(aim_x, aim_y, aim_z);
+
+            const math::Vec2f desired = math::calc_yaw_pitch(eye_pos, aim_point);
+            const math::Vec2f delta = {
+                math::wrap_degrees_180(desired.x - cur_rot.x),
+                desired.y - cur_rot.y
+            };
+
+            mc::queue_aim_rotation_delta(delta);
+            s_water_spoof_active = true;
+
+            const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
+            const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
+            if (abs_dy < kWaterSettleAngle && abs_dp < kWaterSettleAngle) {
+                s_water_armed = true;
+            }
+
+            if (dbg) {
+                mc::print_client_chat(jni,
+                    "\xC2\xA7" "b[Water/aim] AimPlace eye=(%.1f,%.1f,%.1f) aim=(%.1f,%.1f,%.1f)",
+                    eye_pos.x, eye_pos.y, eye_pos.z, aim_x, aim_y, aim_z);
+                mc::print_client_chat(jni,
+                    "\xC2\xA7" "b[Water/aim]  rot=(%.1f,%.1f) desired=(%.1f,%.1f) delta=(%.2f,%.2f) armed=%d",
+                    cur_rot.x, cur_rot.y, desired.x, desired.y, delta.x, delta.y, s_water_armed ? 1 : 0);
+            }
             break;
         }
 
@@ -388,33 +498,151 @@ void tick_water(events::GameContext* ctx) noexcept {
                     mc::inv_player_set_current_item(jni, inv, empty_slot);
                     s_water_bucket_slot = empty_slot;
                     s_water_step_delay = 1;
+                    s_water_state = WaterState::SwitchToEmpty;
+                    if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water/aim] switch to empty slot %d", empty_slot);
+                    return;
                 }
             }
-            s_water_state = WaterState::RetrieveWater;
+            s_water_state = WaterState::AimRetrieve;
+            if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water/aim] WaitRetrieve done -> AimRetrieve");
             break;
         }
 
-        case WaterState::RetrieveWater: {
-            press_use_item(jni, ctx->minecraft);
-            s_water_state = WaterState::SwitchBack;
-            s_water_step_delay = 1;
+        case WaterState::SwitchToEmpty: {
+            s_water_state = WaterState::AimRetrieve;
+            if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water/aim] SwitchToEmpty -> AimRetrieve");
             break;
         }
 
-        case WaterState::SwitchBack: {
-            if (s_water_saved_slot != -1) {
-                jobject inv = mc::player_get_inventory(jni, ctx->local_player);
-                mc::inv_player_set_current_item(jni, inv, s_water_saved_slot);
+        case WaterState::AimRetrieve: {
+            if (!mc::try_claim_aim_priority(kWaterAimPriority)) {
+                if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] AimRetrieve: priority denied");
+                return;
             }
-            mc::release_hotbar_lock(&s_mod.base);
-            s_water_cooldown_ticks = static_cast<int32_t>(s_mod.cooldown.value);
-            reset_water_state();
+
+            const math::Vec3d eye_pos = mc::vec3_to_vec3d(
+                jni, mc::living_get_position_eyes(jni, ctx->local_player));
+            const math::Vec2f cur_rot = math::vec2_add(
+                mc::entity_get_rotation(jni, ctx->local_player),
+                mc::get_pending_aim_rotation_delta());
+
+            const double aim_x = static_cast<double>(s_water_place_block.x) + 0.5;
+            const double aim_y = static_cast<double>(s_water_place_block.y) + 0.5;
+            const double aim_z = static_cast<double>(s_water_place_block.z) + 0.5;
+            const math::Vec3d aim_point = math::make_vec3(aim_x, aim_y, aim_z);
+
+            const math::Vec2f desired = math::calc_yaw_pitch(eye_pos, aim_point);
+            const math::Vec2f delta = {
+                math::wrap_degrees_180(desired.x - cur_rot.x),
+                desired.y - cur_rot.y
+            };
+
+            mc::queue_aim_rotation_delta(delta);
+            s_water_spoof_active = true;
+
+            const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
+            const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
+            if (abs_dy < kWaterSettleAngle && abs_dp < kWaterSettleAngle) {
+                s_water_armed = true;
+            }
+
+            if (dbg) {
+                mc::print_client_chat(jni,
+                    "\xC2\xA7" "b[Water/aim] AimRetrieve delta=(%.2f,%.2f) armed=%d",
+                    delta.x, delta.y, s_water_armed ? 1 : 0);
+            }
             break;
         }
 
         default:
             break;
     }
+}
+
+// --- Water click (in on_game_tick, after rotation has been applied) ---
+
+void tick_water_click(events::GameContext* ctx) noexcept {
+    if (!s_water_armed) return;
+    s_water_armed = false;
+
+    events::JniContext* jni = ctx->jni;
+    const bool dbg = s_mod.debug_water.value;
+
+    jobject mop = mc::mc_get_object_mouse_over(jni, ctx->minecraft);
+    if (mop == nullptr) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/click] mop is null");
+        return;
+    }
+
+    const int32_t mop_type = mc::mop_get_type_ordinal(jni, mop);
+
+    if (s_water_state == WaterState::AimPlace) {
+        if (mop_type != 1) {
+            if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/click] AimPlace mop_type=%d (want 1)", mop_type);
+            return;
+        }
+        const mc::Vec3i hit = mc::mop_get_block_pos_vec3i(jni, mop);
+        if (hit.x != s_water_target_block.x ||
+            hit.y != s_water_target_block.y ||
+            hit.z != s_water_target_block.z) {
+            if (dbg) mc::print_client_chat(jni,
+                "\xC2\xA7" "c[Water/click] AimPlace MISS hit=(%d,%d,%d) want=(%d,%d,%d)",
+                hit.x, hit.y, hit.z,
+                s_water_target_block.x, s_water_target_block.y, s_water_target_block.z);
+            return;
+        }
+
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "a[Water/click] AimPlace HIT -> placing water");
+
+        jobject settings = mc::mc_get_game_settings(jni, ctx->minecraft);
+        jobject use_key = mc::settings_get_key_use_item(jni, settings);
+        mc::key_binding_increment_press_time(jni, use_key);
+
+        s_water_retrieve_ticks = static_cast<int32_t>(s_mod.retrieve_delay.value);
+        s_water_state = WaterState::WaitRetrieve;
+    } else if (s_water_state == WaterState::AimRetrieve) {
+        if (dbg) {
+            if (mop_type == 1) {
+                const mc::Vec3i hit = mc::mop_get_block_pos_vec3i(jni, mop);
+                mc::print_client_chat(jni, "\xC2\xA7" "a[Water/click] AimRetrieve hit=(%d,%d,%d) -> retrieve",
+                    hit.x, hit.y, hit.z);
+            } else {
+                mc::print_client_chat(jni, "\xC2\xA7" "e[Water/click] AimRetrieve mop_type=%d -> retrieve anyway", mop_type);
+            }
+        }
+
+        jobject settings = mc::mc_get_game_settings(jni, ctx->minecraft);
+        jobject use_key = mc::settings_get_key_use_item(jni, settings);
+        mc::key_binding_increment_press_time(jni, use_key);
+
+        s_water_state = WaterState::SwitchBack;
+        s_water_step_delay = 1;
+    }
+}
+
+// --- Rotation spoof query ---
+
+void on_rotation_spoof_query(void* raw_event) noexcept {
+    if (s_water_spoof_active) {
+        auto* ev = static_cast<events::RotationSpoofEvent*>(raw_event);
+        ev->active = true;
+        ev->move_fix = true;
+    }
+}
+
+// --- Post living update: water aim logic ---
+
+void on_post_living_update(void* raw_event) noexcept {
+    auto* ev = static_cast<events::ContextEvent*>(raw_event);
+    events::GameContext* ctx = ev->ctx;
+
+    s_water_spoof_active = false;
+    s_water_armed = false;
+
+    if (!ctx->in_game_focus) return;
+    if (s_water_state == WaterState::Idle) return;
+
+    tick_water_aim(ctx);
 }
 
 // --- Main game tick ---
@@ -445,7 +673,25 @@ void on_game_tick(void* raw_event) noexcept {
     }
 
     if (s_water_state != WaterState::Idle) {
-        tick_water(ctx);
+        tick_water_click(ctx);
+
+        if (s_water_state == WaterState::SwitchBack) {
+            if (s_water_step_delay > 0) {
+                --s_water_step_delay;
+                return;
+            }
+            if (s_water_saved_slot != -1) {
+                events::JniContext* jni = ctx->jni;
+                jobject inv = mc::player_get_inventory(jni, ctx->local_player);
+                mc::inv_player_set_current_item(jni, inv, s_water_saved_slot);
+            }
+            mc::release_hotbar_lock(&s_mod.base);
+            s_water_cooldown_ticks = static_cast<int32_t>(s_mod.cooldown.value);
+            if (s_mod.debug_water.value) {
+                mc::print_client_chat(ctx->jni, "\xC2\xA7" "a[Water] DONE, cooldown=%d", s_water_cooldown_ticks);
+            }
+            reset_water_state();
+        }
         return;
     }
 
@@ -489,6 +735,9 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
 
     gui::widgets::render_section_header(gui, renderer, "Integration");
     s_mod.use_ghost_hand.render(gui, renderer);
+
+    gui::widgets::render_section_header(gui, renderer, "Debug");
+    s_mod.debug_water.render(gui, renderer);
 }
 
 void visit_config(config::ConfigArchive* archive) noexcept {
@@ -502,6 +751,7 @@ void visit_config(config::ConfigArchive* archive) noexcept {
     s_mod.require_not_burning.visit(archive, "require_not_burning");
     s_mod.use_ghost_hand.visit(archive, "use_ghost_hand");
     s_mod.anti_self.visit(archive, "anti_self");
+    s_mod.debug_water.visit(archive, "debug_water");
 }
 
 int format_hud_tag(char* out_buf) noexcept {
