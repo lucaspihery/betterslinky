@@ -344,9 +344,7 @@ void on_render_world_3d(void* event) noexcept {
     }
 
     auto* ev = static_cast<events::RenderWorld3DEvent*>(event);
-    if (ev->is_hand_pass) {
-        return;
-    }
+    events::GameContext* ctx = ev->ctx;
 
     const double pt = static_cast<double>(ev->partial_ticks);
     const math::Vec3d target_interp = math::vec3_lerp(s_indicator_target_prev_pos, s_indicator_target_pos, pt);
@@ -369,10 +367,17 @@ void on_render_world_3d(void* event) noexcept {
     const float z1 = static_cast<float>(rel.z + dir_z * length);
 
     glLineWidth(s_mod.indicator_line_width.value);
-    glDisable(GL_TEXTURE_2D);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glDisable(GL_DEPTH_TEST);
+    if (ev->is_hand_pass) {
+        mc::gl_state_disable_texture_2d(ctx->jni);
+        mc::gl_state_enable_blend(ctx->jni);
+        mc::gl_state_blend_func(ctx->jni, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        mc::gl_state_disable_depth(ctx->jni);
+    } else {
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_DEPTH_TEST);
+    }
 
     glBegin(GL_LINES);
     glColor4f(col.r, col.g, col.b, alpha);
@@ -399,9 +404,15 @@ void on_render_world_3d(void* event) noexcept {
     glVertex3f(x1 + static_cast<float>(right_x * kArrowLen), y1, z1 + static_cast<float>(right_z * kArrowLen));
     glEnd();
 
-    glEnable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glEnable(GL_TEXTURE_2D);
+    if (ev->is_hand_pass) {
+        mc::gl_state_enable_depth(ctx->jni);
+        mc::gl_state_disable_blend(ctx->jni);
+        mc::gl_state_enable_texture_2d(ctx->jni);
+    } else {
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glEnable(GL_TEXTURE_2D);
+    }
 }
 
 // sub_18006C780
