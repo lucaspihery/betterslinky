@@ -4,6 +4,7 @@
 #include "modules/utility/anti_bot.hpp"
 #include "modules/visual/anti_debuff.hpp"
 #include "modules/combat/auto_block.hpp"
+#include "modules/combat/bucket_placement.hpp"
 #include "modules/combat/auto_clicker.hpp"
 #include "modules/utility/auto_pot.hpp"
 #include "modules/utility/auto_rod.hpp"
@@ -95,60 +96,61 @@ events::Module* const* get_module_registry() noexcept {
         get_block_esp_module(),          // [15] Block ESP
         get_block_in_module(),           // [16] Block In
         get_bridge_assist_module(),      // [17] Bridge Assist
-        get_chams_module(),              // [18] Chams
-        get_chest_esp_module(),          // [19] Chest ESP
-        get_chest_stealer_module(),      // [20] Chest Stealer
-        get_clutch_module(),             // [21] Clutch
-        get_criticals_module(),          // [22] Criticals
-        get_debug_module(),              // [23] Debug
-        get_fake_lag_module(),           // [24] Fake Lag
-        get_fast_accel_module(),         // [25] Fast Accel
-        get_fast_mine_module(),          // [26] Fast Mine
-        get_fast_place_module(),         // [27] Fast Place
-        get_free_look_module(),          // [28] Free Look
-        get_friends_module(),            // [29] Friends
-        get_ghost_hand_module(),         // [30] Ghost Hand
-        get_gui_module(),                // [31] GUI
-        get_hitboxes_module(),           // [32] Hitboxes
-        get_hit_select_module(),         // [33] Hit Select
-        get_indicators_module(),         // [34] Indicators
-        get_instant_stop_module(),       // [35] Instant Stop
-        get_inv_manager_module(),        // [36] Inv Manager
-        get_inv_walk_module(),           // [37] Inv Walk
-        get_item_esp_module(),           // [38] Item ESP
-        get_item_use_fix_module(),       // [39] Item Use Fix
-        get_keep_sprint_module(),        // [40] Keep Sprint
-        get_knockback_delay_module(),    // [41] Knockback Delay
-        get_knockback_displace_module(), // [42] Knockback Displace
-        get_lag_range_module(),          // [43] Lag Range
-        get_mod_overlay_module(),        // [44] Mod Overlay
-        get_more_kb_module(),            // [45] More KB
-        get_name_tags_module(),          // [46] Name Tags
-        get_no_hit_delay_module(),       // [47] No Hit Delay
-        get_no_hurt_cam_module(),        // [48] No Hurt Cam
-        get_no_item_release_module(),    // [49] No Item Release
-        get_no_jump_delay_module(),      // [50] No Jump Delay
-        get_no_slow_module(),            // [51] No Slow
-        get_notifications_module(),      // [52] Notifications
-        get_no_use_delay_module(),       // [53] No Use Delay
-        get_null_move_module(),          // [54] Null Move
-        get_outline_module(),            // [55] Outline
-        get_piercing_module(),           // [56] Piercing
-        get_ping_fix_module(),           // [57] Ping Fix
-        get_player_esp_module(),         // [58] Player ESP
-        get_pointers_module(),           // [59] Pointers
-        get_reach_module(),              // [60] Reach
-        get_refill_module(),             // [61] Refill
-        get_safe_walk_module(),          // [62] Safe Walk
-        get_sprint_module(),             // [63] Sprint
-        get_sprint_reset_module(),       // [64] Sprint Reset
-        get_strafe_module(),             // [65] Strafe
-        get_teams_module(),              // [66] Teams
-        get_timer_module(),              // [67] Timer
-        get_timer_range_module(),        // [68] Timer Range
-        get_trajectories_module(),       // [69] Trajectories
-        get_velocity_module(),           // [70] Velocity
-        get_weapons_module(),            // [71] Weapons
+        get_bucket_placement_module(),   // [18] Bucket Placement
+        get_chams_module(),              // [19] Chams
+        get_chest_esp_module(),          // [20] Chest ESP
+        get_chest_stealer_module(),      // [21] Chest Stealer
+        get_clutch_module(),             // [22] Clutch
+        get_criticals_module(),          // [23] Criticals
+        get_debug_module(),              // [24] Debug
+        get_fake_lag_module(),           // [25] Fake Lag
+        get_fast_accel_module(),         // [26] Fast Accel
+        get_fast_mine_module(),          // [27] Fast Mine
+        get_fast_place_module(),         // [28] Fast Place
+        get_free_look_module(),          // [29] Free Look
+        get_friends_module(),            // [30] Friends
+        get_ghost_hand_module(),         // [31] Ghost Hand
+        get_gui_module(),                // [32] GUI
+        get_hitboxes_module(),           // [33] Hitboxes
+        get_hit_select_module(),         // [34] Hit Select
+        get_indicators_module(),         // [35] Indicators
+        get_instant_stop_module(),       // [36] Instant Stop
+        get_inv_manager_module(),        // [37] Inv Manager
+        get_inv_walk_module(),           // [38] Inv Walk
+        get_item_esp_module(),           // [39] Item ESP
+        get_item_use_fix_module(),       // [40] Item Use Fix
+        get_keep_sprint_module(),        // [41] Keep Sprint
+        get_knockback_delay_module(),    // [42] Knockback Delay
+        get_knockback_displace_module(), // [43] Knockback Displace
+        get_lag_range_module(),          // [44] Lag Range
+        get_mod_overlay_module(),        // [45] Mod Overlay
+        get_more_kb_module(),            // [46] More KB
+        get_name_tags_module(),          // [47] Name Tags
+        get_no_hit_delay_module(),       // [48] No Hit Delay
+        get_no_hurt_cam_module(),        // [49] No Hurt Cam
+        get_no_item_release_module(),    // [50] No Item Release
+        get_no_jump_delay_module(),      // [51] No Jump Delay
+        get_no_slow_module(),            // [52] No Slow
+        get_notifications_module(),      // [53] Notifications
+        get_no_use_delay_module(),       // [54] No Use Delay
+        get_null_move_module(),          // [55] Null Move
+        get_outline_module(),            // [56] Outline
+        get_piercing_module(),           // [57] Piercing
+        get_ping_fix_module(),           // [58] Ping Fix
+        get_player_esp_module(),         // [59] Player ESP
+        get_pointers_module(),           // [60] Pointers
+        get_reach_module(),              // [61] Reach
+        get_refill_module(),             // [62] Refill
+        get_safe_walk_module(),          // [63] Safe Walk
+        get_sprint_module(),             // [64] Sprint
+        get_sprint_reset_module(),       // [65] Sprint Reset
+        get_strafe_module(),             // [66] Strafe
+        get_teams_module(),              // [67] Teams
+        get_timer_module(),              // [68] Timer
+        get_timer_range_module(),        // [69] Timer Range
+        get_trajectories_module(),       // [70] Trajectories
+        get_velocity_module(),           // [71] Velocity
+        get_weapons_module(),            // [72] Weapons
     };
     return s_registry;
 }

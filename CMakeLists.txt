@@ -138,10 +138,11 @@ set(SLINKY_CORE_SOURCES
 )
 
 set(SLINKY_MODULE_SOURCES
-    # Combat (17)
+    # Combat (18)
     src/modules/combat/aim_assist.cpp
     src/modules/combat/auto_block.cpp
     src/modules/combat/auto_clicker.cpp
+    src/modules/combat/bucket_placement.cpp
     src/modules/combat/auto_weapon.cpp
     src/modules/combat/backtrack.cpp
     src/modules/combat/criticals.cpp

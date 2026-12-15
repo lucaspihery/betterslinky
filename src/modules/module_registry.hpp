@@ -5,7 +5,7 @@
 
 namespace slinky::modules {
 
-inline constexpr size_t kModuleRegistryCount = 72;
+inline constexpr size_t kModuleRegistryCount = 73;
 
 // Returns the 72-element module registry in alphabetical order
 events::Module* const* get_module_registry() noexcept;
