@@ -375,7 +375,13 @@ void on_render_world_3d(void* event) noexcept {
     const float y1 = y0;
     const float z1 = static_cast<float>(rel.z + dir_z * length * static_cast<double>(scale_bounce));
 
-    glLineWidth(s_mod.indicator_line_width.value);
+    const float anim_progress = std::fmin(1.0f, static_cast<float>(elapsed * 4.0));
+    const float ease_progress = 1.0f - (1.0f - anim_progress) * (1.0f - anim_progress);
+
+    const float draw_x1 = math::lerpf(x0, x1, ease_progress);
+    const float draw_z1 = math::lerpf(z0, z1, ease_progress);
+
+    glLineWidth(s_mod.indicator_line_width.value * 2.5f);
     if (ev->is_hand_pass) {
         mc::gl_state_disable_texture_2d(ctx->jni);
         mc::gl_state_enable_blend(ctx->jni);
@@ -397,19 +403,19 @@ void on_render_world_3d(void* event) noexcept {
         const float a0 = alpha * (0.4f + 0.6f * t0);
         const float a1 = alpha * (0.4f + 0.6f * t1);
         glColor4f(col.r, col.g, col.b, a0);
-        glVertex3f(math::lerpf(x0, x1, t0), y0, math::lerpf(z0, z1, t0));
+        glVertex3f(math::lerpf(x0, draw_x1, t0), y0, math::lerpf(z0, draw_z1, t0));
         glColor4f(col.r, col.g, col.b, a1);
-        glVertex3f(math::lerpf(x0, x1, t1), y0, math::lerpf(z0, z1, t1));
+        glVertex3f(math::lerpf(x0, draw_x1, t1), y0, math::lerpf(z0, draw_z1, t1));
     }
     glEnd();
 
-    constexpr float kArrowLen = 0.5f;
-    constexpr float kArrowWidth = 0.38f;
+    constexpr float kArrowLen = 0.25f;
+    constexpr float kArrowWidth = 0.15f;
     const float arrow_scale = scale_bounce;
-    const float tip_x = x1;
-    const float tip_z = z1;
-    const float base_x = x1 - static_cast<float>(dir_x * kArrowLen * arrow_scale);
-    const float base_z = z1 - static_cast<float>(dir_z * kArrowLen * arrow_scale);
+    const float tip_x = draw_x1;
+    const float tip_z = draw_z1;
+    const float base_x = draw_x1 - static_cast<float>(dir_x * kArrowLen * arrow_scale);
+    const float base_z = draw_z1 - static_cast<float>(dir_z * kArrowLen * arrow_scale);
     const float left_x = base_x + static_cast<float>(perp_x * kArrowWidth * arrow_scale);
     const float left_z = base_z + static_cast<float>(perp_z * kArrowWidth * arrow_scale);
     const float right_x = base_x - static_cast<float>(perp_x * kArrowWidth * arrow_scale);
@@ -444,8 +450,11 @@ void on_render_world_3d(void* event) noexcept {
         }
         const float chev_alpha = alpha * (0.5f + 0.5f * pos_along) *
             (1.0f - std::fmax(0.0f, (pos_along - 0.7f) / 0.15f));
-        const float cx = math::lerpf(x0, x1, pos_along);
-        const float cz = math::lerpf(z0, z1, pos_along);
+        if (pos_along > ease_progress) {
+            continue;
+        }
+        const float cx = math::lerpf(x0, draw_x1, pos_along / ease_progress);
+        const float cz = math::lerpf(z0, draw_z1, pos_along / ease_progress);
         const float fwd_x = cx + static_cast<float>(dir_x * 0.1);
         const float fwd_z = cz + static_cast<float>(dir_z * 0.1);
         const float cl_x = cx + static_cast<float>(perp_x * kChevronWidth);
