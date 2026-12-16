@@ -127,6 +127,10 @@ bool nametags_can_render_vanilla_name(
     jobject renderer,
     jobject entity) noexcept;
 
+// True while Outline re-renders an entity into its silhouette mask; vanilla
+// name tags must be suppressed during that pass.
+bool outline_is_mask_pass() noexcept;
+
 // RenderPlayer.doRender hook delegate for outline glow effect
 void outline_render_living_model(
     events::JniContext* jni,

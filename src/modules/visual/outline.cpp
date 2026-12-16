@@ -31,6 +31,416 @@ config::BoolSetting s_hide_in_inventory{{}, "Hide in inventory", true, false};
 
 bool s_in_gui = false;
 
+// ---------------------------------------------------------------------------
+// Silhouette glow renderer
+//
+// 1. Every outlined player is re-rendered into an offscreen mask (white where
+//    the entity covers the screen, transparent elsewhere).
+// 2. After the world pass, the mask is blurred (separable gaussian) and
+//    composited onto Minecraft's framebuffer. Pixels inside the silhouette are
+//    discarded, so only a crisp edge line plus a soft halo around the entity
+//    is drawn; the entity itself keeps its normal look.
+// ---------------------------------------------------------------------------
+
+constexpr int kMaxBlurRadius = 32;
+
+GLuint s_mask_fbo = 0;
+GLuint s_mask_tex = 0;
+GLuint s_mask_depth = 0;
+GLenum s_mask_depth_format = 0;
+GLuint s_blur_fbo = 0;
+GLuint s_blur_tex = 0;
+GLsizei s_target_w = 0;
+GLsizei s_target_h = 0;
+
+GLuint s_silhouette_prog = 0;
+GLuint s_blur_prog = 0;
+GLuint s_composite_prog = 0;
+
+bool s_gl_ready = false;
+bool s_gl_failed = false;
+bool s_depth_copy_failed = false;
+bool s_mask_has_content = false;
+bool s_mask_depth_copied = false;
+bool s_in_mask_pass = false;
+
+constexpr const char* kSilhouetteVs = R"(#version 120
+void main() {
+    gl_Position = ftransform();
+    gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;
+})";
+
+constexpr const char* kSilhouetteFs = R"(#version 120
+uniform sampler2D u_tex;
+void main() {
+    if (texture2D(u_tex, gl_TexCoord[0].st).a < 0.1) {
+        discard;
+    }
+    gl_FragColor = vec4(1.0);
+})";
+
+constexpr const char* kFullscreenVs = R"(#version 120
+varying vec2 v_uv;
+void main() {
+    v_uv = gl_Vertex.xy * 0.5 + 0.5;
+    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);
+})";
+
+// Horizontal gaussian pass over the mask.
+constexpr const char* kBlurFs = R"(#version 120
+uniform sampler2D u_mask;
+uniform vec2 u_texel;
+uniform float u_radius;
+varying vec2 v_uv;
+void main() {
+    float sigma = max(u_radius * 0.5, 0.5);
+    float sum = 0.0;
+    float norm = 0.0;
+    for (int i = -32; i <= 32; ++i) {
+        float fi = float(i);
+        if (abs(fi) > u_radius) {
+            continue;
+        }
+        float w = exp(-(fi * fi) / (2.0 * sigma * sigma));
+        sum += texture2D(u_mask, v_uv + vec2(fi * u_texel.x, 0.0)).a * w;
+        norm += w;
+    }
+    gl_FragColor = vec4(sum / norm);
+})";
+
+// Vertical gaussian pass + edge detection + composite. The silhouette
+// interior is discarded so the entity is never filled.
+constexpr const char* kCompositeFs = R"(#version 120
+uniform sampler2D u_mask;
+uniform sampler2D u_blur;
+uniform vec2 u_texel;
+uniform float u_radius;
+uniform vec3 u_color;
+uniform float u_intensity;
+varying vec2 v_uv;
+void main() {
+    if (texture2D(u_mask, v_uv).a > 0.5) {
+        discard;
+    }
+
+    float sigma = max(u_radius * 0.5, 0.5);
+    float sum = 0.0;
+    float norm = 0.0;
+    for (int i = -32; i <= 32; ++i) {
+        float fi = float(i);
+        if (abs(fi) > u_radius) {
+            continue;
+        }
+        float w = exp(-(fi * fi) / (2.0 * sigma * sigma));
+        sum += texture2D(u_blur, v_uv + vec2(0.0, fi * u_texel.y)).a * w;
+        norm += w;
+    }
+    float glow = clamp((sum / norm) * u_intensity * 1.4, 0.0, 1.0);
+
+    // Crisp contour: any silhouette pixel within ~1.5px of this one.
+    float edge = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            vec2 off = vec2(float(x), float(y)) * u_texel * 1.5;
+            edge = max(edge, texture2D(u_mask, v_uv + off).a);
+        }
+    }
+    edge = clamp(edge * min(u_intensity + 0.25, 1.0), 0.0, 1.0);
+
+    float alpha = max(edge, glow);
+    if (alpha <= 0.003) {
+        discard;
+    }
+    vec3 color = mix(u_color, vec3(1.0), edge * 0.25);
+    gl_FragColor = vec4(color, alpha);
+})";
+
+GLuint compile_shader(GLenum type, const char* src) noexcept {
+    GLuint shader = glCreateShader(type);
+    if (shader == 0) {
+        return 0;
+    }
+    glShaderSource(shader, 1, &src, nullptr);
+    glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+GLuint link_program(const char* vs_src, const char* fs_src) noexcept {
+    const GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
+    const GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) glDeleteShader(vs);
+        if (fs != 0) glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+void drain_gl_errors() noexcept {
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
+    }
+}
+
+bool ensure_programs() noexcept {
+    if (s_gl_ready) {
+        return true;
+    }
+    if (s_gl_failed) {
+        return false;
+    }
+    if (!GLAD_GL_VERSION_3_0) {
+        s_gl_failed = true;
+        return false;
+    }
+
+    GLint prev_prog = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+
+    s_silhouette_prog = link_program(kSilhouetteVs, kSilhouetteFs);
+    s_blur_prog = link_program(kFullscreenVs, kBlurFs);
+    s_composite_prog = link_program(kFullscreenVs, kCompositeFs);
+    if (s_silhouette_prog == 0 || s_blur_prog == 0 || s_composite_prog == 0) {
+        s_gl_failed = true;
+        return false;
+    }
+
+    glUseProgram(s_silhouette_prog);
+    glUniform1i(glGetUniformLocation(s_silhouette_prog, "u_tex"), 0);
+    glUseProgram(s_blur_prog);
+    glUniform1i(glGetUniformLocation(s_blur_prog, "u_mask"), 0);
+    glUseProgram(s_composite_prog);
+    glUniform1i(glGetUniformLocation(s_composite_prog, "u_mask"), 0);
+    glUniform1i(glGetUniformLocation(s_composite_prog, "u_blur"), 1);
+    glUseProgram(static_cast<GLuint>(prev_prog));
+
+    s_gl_ready = true;
+    return true;
+}
+
+GLuint create_color_texture(GLsizei w, GLsizei h) noexcept {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    return tex;
+}
+
+void destroy_targets() noexcept {
+    if (s_mask_fbo != 0) glDeleteFramebuffers(1, &s_mask_fbo);
+    if (s_blur_fbo != 0) glDeleteFramebuffers(1, &s_blur_fbo);
+    if (s_mask_tex != 0) glDeleteTextures(1, &s_mask_tex);
+    if (s_blur_tex != 0) glDeleteTextures(1, &s_blur_tex);
+    if (s_mask_depth != 0) glDeleteRenderbuffers(1, &s_mask_depth);
+    s_mask_fbo = s_blur_fbo = s_mask_tex = s_blur_tex = s_mask_depth = 0;
+    s_target_w = s_target_h = 0;
+    s_mask_depth_format = 0;
+}
+
+// Depth format of the framebuffer Minecraft is rendering into, so the depth
+// blit used by "Occluded only" has matching formats.
+GLenum query_depth_format(GLint game_fbo) noexcept {
+    if (game_fbo == 0) {
+        return GL_DEPTH24_STENCIL8;
+    }
+    GLint type = GL_NONE;
+    glGetFramebufferAttachmentParameteriv(
+        GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+    if (type == GL_RENDERBUFFER) {
+        GLint name = 0;
+        glGetFramebufferAttachmentParameteriv(
+            GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+        GLint prev_rb = 0;
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(name));
+        GLint fmt = 0;
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &fmt);
+        glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prev_rb));
+        if (fmt != 0) {
+            return static_cast<GLenum>(fmt);
+        }
+    }
+    return GL_DEPTH_COMPONENT24;
+}
+
+// Must be called with the game's framebuffer bound. Leaves GL_TEXTURE_2D
+// binding on the active unit and framebuffer bindings to the caller to restore.
+bool ensure_targets(GLsizei w, GLsizei h, GLint game_fbo) noexcept {
+    const GLenum depth_format = query_depth_format(game_fbo);
+    if (s_mask_fbo != 0 && w == s_target_w && h == s_target_h &&
+        depth_format == s_mask_depth_format) {
+        return true;
+    }
+    destroy_targets();
+
+    s_mask_tex = create_color_texture(w, h);
+    s_blur_tex = create_color_texture(w, h);
+
+    GLint prev_rb = 0;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+    glGenRenderbuffers(1, &s_mask_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, s_mask_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, depth_format, w, h);
+    glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prev_rb));
+
+    glGenFramebuffers(1, &s_mask_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_mask_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_mask_tex, 0);
+    const bool packed = depth_format == GL_DEPTH24_STENCIL8 || depth_format == GL_DEPTH32F_STENCIL8;
+    glFramebufferRenderbuffer(
+        GL_FRAMEBUFFER, packed ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+        GL_RENDERBUFFER, s_mask_depth);
+    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+
+    glGenFramebuffers(1, &s_blur_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_blur_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_blur_tex, 0);
+    ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+
+    if (!ok) {
+        destroy_targets();
+        s_gl_failed = true;
+        return false;
+    }
+
+    s_target_w = w;
+    s_target_h = h;
+    s_mask_depth_format = depth_format;
+    s_mask_has_content = false;
+    s_depth_copy_failed = false;
+    return true;
+}
+
+float blur_radius_px() noexcept {
+    float r = s_thickness.value * 2.5f;
+    if (r < 1.0f) r = 1.0f;
+    if (r > static_cast<float>(kMaxBlurRadius)) r = static_cast<float>(kMaxBlurRadius);
+    return r;
+}
+
+void draw_fullscreen_quad() noexcept {
+    glBegin(GL_QUADS);
+    glVertex2f(-1.0f, -1.0f);
+    glVertex2f(1.0f, -1.0f);
+    glVertex2f(1.0f, 1.0f);
+    glVertex2f(-1.0f, 1.0f);
+    glEnd();
+}
+
+void composite_glow() noexcept {
+    if (!s_mask_has_content) {
+        return;
+    }
+    s_mask_has_content = false;
+    s_mask_depth_copied = false;
+    if (!s_gl_ready || s_mask_fbo == 0) {
+        return;
+    }
+
+    GLint prev_draw_fbo = 0;
+    GLint prev_read_fbo = 0;
+    GLint prev_viewport[4]{};
+    GLint prev_prog = 0;
+    GLint prev_active_tex = 0;
+    GLint prev_tex0 = 0;
+    GLint prev_tex1 = 0;
+    GLint prev_blend_src = 0;
+    GLint prev_blend_dst = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    glGetIntegerv(GL_VIEWPORT, prev_viewport);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+    glGetIntegerv(GL_BLEND_SRC, &prev_blend_src);
+    glGetIntegerv(GL_BLEND_DST, &prev_blend_dst);
+    const GLboolean prev_blend = glIsEnabled(GL_BLEND);
+    const GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+    const GLboolean prev_alpha = glIsEnabled(GL_ALPHA_TEST);
+    glActiveTexture(GL_TEXTURE1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex1);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
+
+    const float radius = blur_radius_px();
+    const float texel_x = 1.0f / static_cast<float>(s_target_w);
+    const float texel_y = 1.0f / static_cast<float>(s_target_h);
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_ALPHA_TEST);
+
+    // Pass 1: horizontal blur of the mask into the blur target.
+    glBindFramebuffer(GL_FRAMEBUFFER, s_blur_fbo);
+    glViewport(0, 0, s_target_w, s_target_h);
+    glDisable(GL_BLEND);
+    glUseProgram(s_blur_prog);
+    glUniform2f(glGetUniformLocation(s_blur_prog, "u_texel"), texel_x, texel_y);
+    glUniform1f(glGetUniformLocation(s_blur_prog, "u_radius"), radius);
+    glBindTexture(GL_TEXTURE_2D, s_mask_tex);
+    draw_fullscreen_quad();
+
+    // Pass 2: vertical blur + contour, composited onto the game framebuffer.
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
+    glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(s_composite_prog);
+    glUniform2f(glGetUniformLocation(s_composite_prog, "u_texel"), texel_x, texel_y);
+    glUniform1f(glGetUniformLocation(s_composite_prog, "u_radius"), radius);
+    glUniform3f(
+        glGetUniformLocation(s_composite_prog, "u_color"),
+        s_color.value.r, s_color.value.g, s_color.value.b);
+    glUniform1f(glGetUniformLocation(s_composite_prog, "u_intensity"), s_intensity.value);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, s_blur_tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s_mask_tex);
+    draw_fullscreen_quad();
+
+    // Restore everything we touched.
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex1));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
+    glActiveTexture(static_cast<GLenum>(prev_active_tex));
+    glBlendFunc(static_cast<GLenum>(prev_blend_src), static_cast<GLenum>(prev_blend_dst));
+    if (prev_blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (prev_depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (prev_cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (prev_alpha) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST);
+}
+
+void on_render_world_3d(void* raw_event) noexcept {
+    (void)raw_event;
+    composite_glow();
+}
+
 void on_game_tick(void* raw_event) noexcept {
     if (!s_hide_in_inventory.value) {
         s_in_gui = false;
@@ -69,9 +479,10 @@ int format_hud_tag(char* out_buf) noexcept {
 events::Module create_module() noexcept {
     events::Module mod{};
     mod.name = "Outline";
-    mod.description = "Renders a glow outline around players.";
+    mod.description = "Draws a glowing contour around players.";
     mod.category = events::ModuleCategory::Visual;
     mod.events[events::kEventGameTick] = {&on_game_tick, 0};
+    mod.events[events::kEventRenderWorld3D] = {&on_render_world_3d, 0};
     mod.render_settings = &render_settings;
     mod.visit_config = &visit_config;
     mod.format_hud_tag = &format_hud_tag;
@@ -106,47 +517,103 @@ void outline_render_living_model(
         return;
     }
 
+    // Inventory / GUI previews use an orthographic projection; the glow is
+    // composited in the world pass only, so skip those.
+    GLfloat projection[16];
+    glGetFloatv(GL_PROJECTION_MATRIX, projection);
+    if (projection[15] == 1.0f && projection[11] == 0.0f) {
+        return;
+    }
+
+    if (!ensure_programs()) {
+        return;
+    }
+
+    GLint prev_draw_fbo = 0;
+    GLint prev_read_fbo = 0;
+    GLint viewport[4]{};
+    GLint prev_tex = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    const GLsizei w = viewport[0] + viewport[2];
+    const GLsizei h = viewport[1] + viewport[3];
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    const bool targets_ok = ensure_targets(w, h, prev_draw_fbo);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
+    if (!targets_ok) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
+        return;
+    }
+
+    if (!s_mask_has_content) {
+        GLfloat prev_clear[4]{};
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, prev_clear);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_mask_fbo);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+        s_mask_has_content = true;
+    }
+
+    // "Occluded only" needs the world depth: copy it once per frame.
+    bool use_depth = false;
+    if (s_occluded_only.value && !s_depth_copy_failed) {
+        if (!s_mask_depth_copied) {
+            drain_gl_errors();
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_mask_fbo);
+            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            if (glGetError() != GL_NO_ERROR) {
+                s_depth_copy_failed = true;
+            } else {
+                s_mask_depth_copied = true;
+            }
+        }
+        use_depth = s_mask_depth_copied;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, s_mask_fbo);
+
+    GLint prev_prog = 0;
+    GLint prev_depth_func = GL_LEQUAL;
+    GLboolean prev_depth_mask = GL_TRUE;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_DEPTH_FUNC, &prev_depth_func);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_depth_mask);
+    const GLboolean prev_depth_test = glIsEnabled(GL_DEPTH_TEST);
+
     // Raw GL calls bypass GlStateManager tracking so the entity renderer's
     // internal GlStateManager calls become no-ops and our state sticks.
-    if (s_occluded_only.value) {
+    if (use_depth) {
+        glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_GREATER);
     } else {
         glDisable(GL_DEPTH_TEST);
     }
-    glDisable(GL_TEXTURE_2D);
-    glDisable(GL_LIGHTING);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_FRONT);
+    glDepthMask(GL_FALSE);
+    glUseProgram(s_silhouette_prog);
 
-    const float alpha = (s_intensity.value < 1.0f)
-        ? s_intensity.value
-        : 1.0f;
-    glColor4f(s_color.value.r, s_color.value.g, s_color.value.b, alpha);
-
-    glPushMatrix();
-    const float scale = 1.0f + s_thickness.value * 0.015f;
-    glTranslated(x, y + 0.9, z);
-    glScalef(scale, scale, scale);
-    glTranslated(-x, -(y + 0.9), -z);
-
+    s_in_mask_pass = true;
     minecraft::renderer_living_do_render_super(
         jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
+    s_in_mask_pass = false;
 
-    glPopMatrix();
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    glDepthMask(prev_depth_mask);
+    glDepthFunc(static_cast<GLenum>(prev_depth_func));
+    if (prev_depth_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
 
-    // Restore GL state to match GlStateManager's tracked values.
-    glCullFace(GL_BACK);
-    if (s_occluded_only.value) {
-        glDepthFunc(GL_LEQUAL);
-    } else {
-        glEnable(GL_DEPTH_TEST);
-    }
-    glEnable(GL_TEXTURE_2D);
-    glEnable(GL_LIGHTING);
-    glDisable(GL_BLEND);
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
+}
+
+bool outline_is_mask_pass() noexcept {
+    return s_in_mask_pass;
 }
 
 events::Module* get_outline_module() noexcept {

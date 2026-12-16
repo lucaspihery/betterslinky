@@ -758,6 +758,9 @@ bool nametags_can_render_vanilla_name(
     events::JniContext* jni,
     jobject renderer,
     jobject entity) noexcept {
+    if (outline_is_mask_pass()) {
+        return false;
+    }
     if (get_name_tags_module()->enabled &&
         minecraft::as_entity_player(jni, entity) != nullptr &&
         !minecraft::player_has_tag_flags(jni, entity, minecraft::kPlayerTagBot)) {
