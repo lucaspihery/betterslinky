@@ -943,15 +943,96 @@ bool handle_client_outgoing_packet(
     return ev.cancelled;
 }
 
-// Matches sub_18002E7F0
+namespace {
+
+double vec3_component(const math::Vec3d& v, int axis) noexcept {
+    return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+}
+
+// Port of Vec3.getIntermediateWith{X,Y,Z}Value: point of segment a->b whose `axis` coordinate is `value`.
+bool segment_point_at(const math::Vec3d& a, const math::Vec3d& b, int axis, double value,
+                      math::Vec3d* out) noexcept {
+    const math::Vec3d d = math::vec3_sub(b, a);
+    const double da = vec3_component(d, axis);
+    if (da * da < 1.0000000116860974E-7) {
+        return false;
+    }
+    const double t = (value - vec3_component(a, axis)) / da;
+    if (t < 0.0 || t > 1.0) {
+        return false;
+    }
+    *out = math::make_vec3(a.x + d.x * t, a.y + d.y * t, a.z + d.z * t);
+    return true;
+}
+
+// Port of AxisAlignedBB.calculateIntercept(Vec3, Vec3) (1.7.10 and 1.8.9), returning only the hit
+// vector. Same face order, inclusive bounds and nearest-face selection as vanilla, without the two
+// JNI calls (new AxisAlignedBB + calculateIntercept) and two local refs it used to cost per entity.
+bool ray_aabb_intercept(const math::AABB& box, const math::Vec3d& a, const math::Vec3d& b,
+                              math::Vec3d* out_hit) noexcept {
+    bool found = false;
+    double best_sq = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double planes[2] = {vec3_component(box.min, axis), vec3_component(box.max, axis)};
+        for (double plane : planes) {
+            math::Vec3d p{};
+            if (!segment_point_at(a, b, axis, plane, &p)) {
+                continue;
+            }
+            bool on_face = true;
+            for (int other = 0; other < 3; ++other) {
+                if (other == axis) {
+                    continue;
+                }
+                const double c = vec3_component(p, other);
+                if (c < vec3_component(box.min, other) || c > vec3_component(box.max, other)) {
+                    on_face = false;
+                    break;
+                }
+            }
+            if (!on_face) {
+                continue;
+            }
+            const double sq = math::vec3_dist_sq(a, p);
+            if (!found || sq < best_sq) {
+                found = true;
+                best_sq = sq;
+                *out_hit = p;
+            }
+        }
+    }
+    return found;
+}
+
+// Releases every local ref created in the custom raycast when the function returns.
+struct LocalFrameGuard {
+    JNIEnv* env;
+    ~LocalFrameGuard() { env->PopLocalFrame(nullptr); }
+};
+
+} // namespace
+
+// Matches sub_18002E7F0, with Ghost Hand applied as a pre-filter and local refs released.
 void compute_reach_raycast(const events::ReachRaycastQueryEvent* query) noexcept {
     events::GameContext* ctx = query->ctx;
     events::JniContext* jni = ctx->jni;
+    JNIEnv* env = jni->env;
+
+    // Consumed on every raycast (even early returns) so Ghost Hand's cached frame state never goes stale.
+    const bool ghost_hand_active = modules::ghost_hand_begin_raycast(ctx);
+
+    // The resulting MovingObjectPosition is stored in Minecraft.objectMouseOver (a Java field) before
+    // the frame is popped, so nothing created here needs to outlive it.
+    if (env->PushLocalFrame(32) != 0) {
+        env->ExceptionClear();
+        return;
+    }
+    LocalFrameGuard frame_guard{env};
 
     const double max_reach = query->reach_distance;
     double block_limit = max_reach + 1.5;
 
-    bool ignore_blocks = modules::piercing_should_ignore_blocks(ctx);
+    const bool ignore_blocks = modules::piercing_should_ignore_blocks(ctx);
     jobject block_mop = minecraft::living_ray_trace(jni, ctx->local_player, max_reach + 1.5, 1.0f);
     jobject eye_vec_obj = minecraft::living_get_position_eyes(jni, ctx->local_player);
     const math::Vec3d eye_pos = minecraft::vec3_to_vec3d(jni, eye_vec_obj);
@@ -964,106 +1045,106 @@ void compute_reach_raycast(const events::ReachRaycastQueryEvent* query) noexcept
 
     const math::Vec3d look_vec = minecraft::entity_get_look_vector(jni, ctx->local_player);
     const math::Vec3d ray_end = math::vec3_add(eye_pos, math::vec3_scale(look_vec, block_limit));
-    jobject ray_end_obj = minecraft::vec3_new(jni, ray_end);
 
     jobject entity_list = minecraft::world_get_loaded_entity_list(jni, ctx->world);
     const int32_t entity_count = minecraft::java_list_size(jni, entity_list);
 
-    bool block_hit_only = false;
-    if (block_mop != nullptr) {
-        block_hit_only = (minecraft::mop_get_type_ordinal(jni, block_mop) == 1);
+    const bool block_hit = block_mop != nullptr &&
+                           minecraft::mop_get_type_ordinal(jni, block_mop) == 1;
+    // Ghost Hand only matters when there is a block behind the entities to interact with. Ignored
+    // entities are skipped before any other work, as if they were not in the world: the ray then hits
+    // the next non-ignored entity or the block, independently of the entity list order.
+    const bool skip_ignored = ghost_hand_active && block_hit;
+
+    jobject best_entity = nullptr;  // Local ref in the outer frame
+    math::Vec3d best_hit_pos = eye_pos;
+    double best_dist = max_reach;
+    bool best_inside_box = false;
+
+    for (int32_t i = 0; i < entity_count; ++i) {
+        // Per-entity frame: everything created for a rejected entity is released immediately.
+        if (env->PushLocalFrame(16) != 0) {
+            env->ExceptionClear();
+            break;
+        }
+
+        jobject entity = minecraft::java_list_get(jni, entity_list, i);
+        bool keep = false;
+
+        do {
+            if (env->IsSameObject(ctx->local_player, entity) != JNI_FALSE) {
+                break;
+            }
+            if (!minecraft::entity_can_be_collided_with(jni, entity)) {
+                break;
+            }
+            if (skip_ignored && modules::ghost_hand_should_ignore_entity(ctx, entity)) {
+                break;
+            }
+
+            jobject raw_bbox_obj = minecraft::entity_get_bounding_box(jni, entity);
+            const math::AABB expanded_box = math::aabb_expand(
+                minecraft::aabb_to_aabb(jni, raw_bbox_obj),
+                query->hitbox_expansion);
+            math::Vec3d intercept_pos{};
+            const bool has_intercept = ray_aabb_intercept(expanded_box, eye_pos, ray_end, &intercept_pos);
+
+            if (math::aabb_contains_point(expanded_box, eye_pos)) {
+                if (best_dist < 0.0) {
+                    best_inside_box = true;
+                } else if (best_entity != nullptr &&
+                           modules::piercing_compare_targets(ctx, best_entity, entity, true) == 1) {
+                    best_inside_box = true;
+                } else {
+                    keep = true;
+                    best_hit_pos = has_intercept ? intercept_pos : eye_pos;
+                    best_dist = 0.0;
+                    best_inside_box = true;
+                }
+            } else if (has_intercept) {
+                const double cand_dist = math::vec3_dist(eye_pos, intercept_pos);
+
+                const int32_t cmp = modules::piercing_compare_targets(ctx, best_entity, entity, best_inside_box);
+                if (cmp == 2) {
+                    // Closest target wins. best_dist starts at max_reach, so nothing beyond reach is accepted.
+                    keep = cand_dist < best_dist;
+                } else if (cmp == 0 && cand_dist < max_reach) {
+                    keep = true;
+                }
+
+                if (keep) {
+                    best_hit_pos = intercept_pos;
+                    best_dist = cand_dist;
+                }
+            }
+        } while (false);
+
+        jobject kept = env->PopLocalFrame(keep ? entity : nullptr);
+        if (keep) {
+            if (best_entity != nullptr) {
+                env->DeleteLocalRef(best_entity);
+            }
+            best_entity = kept;
+        }
     }
 
-    if (entity_count <= 0) {
-        if (block_hit_only) {
+    if (best_entity == nullptr) {
+        if (block_hit) {
             minecraft::mc_set_object_mouse_over(jni, ctx->minecraft, block_mop);
         }
         return;
     }
 
-    jobject best_entity = nullptr;
-    jobject best_hit_vec = nullptr;
-    double best_dist = max_reach;
-    bool best_inside_box = false;
-
-    for (int32_t i = 0; i < entity_count; ++i) {
-        jobject entity = minecraft::java_list_get(jni, entity_list, i);
-        if (jni->env->IsSameObject(ctx->local_player, entity) != JNI_FALSE) {
-            continue;
-        }
-        if (!minecraft::entity_can_be_collided_with(jni, entity)) {
-            continue;
-        }
-
-        jobject raw_bbox_obj = minecraft::entity_get_bounding_box(jni, entity);
-        const math::AABB expanded_box = math::aabb_expand(
-            minecraft::aabb_to_aabb(jni, raw_bbox_obj),
-            query->hitbox_expansion);
-        jobject expanded_bbox_obj = minecraft::aabb_new(jni, expanded_box);
-        jobject intercept_mop = minecraft::aabb_calculate_intercept(
-            jni, expanded_bbox_obj, eye_vec_obj, ray_end_obj);
-
-        if (math::aabb_contains_point(expanded_box, eye_pos)) {
-            if (best_dist < 0.0) {
-                best_inside_box = true;
-            } else if (best_entity != nullptr &&
-                       modules::piercing_compare_targets(ctx, best_entity, entity, true) == 1) {
-                best_inside_box = true;
-            } else {
-                best_entity = entity;
-                best_hit_vec = (intercept_mop != nullptr)
-                    ? minecraft::mop_get_hit_vec(jni, intercept_mop)
-                    : eye_vec_obj;
-                best_dist = 0.0;
-                best_inside_box = true;
-            }
-        } else if (intercept_mop != nullptr) {
-            jobject cand_hit_vec = minecraft::mop_get_hit_vec(jni, intercept_mop);
-            const math::Vec3d cand_hit_pos = minecraft::vec3_to_vec3d(jni, cand_hit_vec);
-            const double cand_dist = math::vec3_dist(eye_pos, cand_hit_pos);
-
-            const int32_t cmp = modules::piercing_compare_targets(ctx, best_entity, entity, best_inside_box);
-            bool accept = false;
-            if (cmp == 2) {
-                // Closest target wins. best_dist starts at max_reach, so nothing beyond reach is accepted.
-                accept = cand_dist < best_dist;
-            } else if (cmp == 0 && cand_dist < max_reach) {
-                accept = true;
-            }
-
-            if (accept) {
-                best_entity = entity;
-                best_hit_vec = cand_hit_vec;
-                best_dist = cand_dist;
-            }
-        } else {
-            continue;
-        }
-
-        if (best_entity != nullptr) {
-            const bool ignored = modules::ghost_hand_should_ignore_entity(ctx, best_entity);
-            block_hit_only = ignored && block_hit_only;
-        }
-    }
-
-    if (block_hit_only) {
-        minecraft::mc_set_object_mouse_over(jni, ctx->minecraft, block_mop);
-        return;
-    }
-
-    if (best_entity != nullptr) {
-        const bool within_limit = (best_dist <= block_limit);
-        if (ignore_blocks || within_limit || block_mop == nullptr) {
-            jobject target_bbox_obj = minecraft::entity_get_bounding_box(jni, best_entity);
-            const math::AABB vanilla_box = math::aabb_expand(
-                minecraft::aabb_to_aabb(jni, target_bbox_obj),
-                0.10000000149011612);
-            const math::Vec3d raw_hit_pos = minecraft::vec3_to_vec3d(jni, best_hit_vec);
-            const math::Vec3d clamped_hit_pos = math::aabb_closest_point(vanilla_box, raw_hit_pos);
-            jobject clamped_vec_obj = minecraft::vec3_new(jni, clamped_hit_pos);
-            jobject entity_mop = minecraft::mop_new_entity_hit(jni, best_entity, clamped_vec_obj);
-            minecraft::mc_set_object_mouse_over(jni, ctx->minecraft, entity_mop);
-        }
+    const bool within_limit = (best_dist <= block_limit);
+    if (ignore_blocks || within_limit || block_mop == nullptr) {
+        jobject target_bbox_obj = minecraft::entity_get_bounding_box(jni, best_entity);
+        const math::AABB vanilla_box = math::aabb_expand(
+            minecraft::aabb_to_aabb(jni, target_bbox_obj),
+            0.10000000149011612);
+        const math::Vec3d clamped_hit_pos = math::aabb_closest_point(vanilla_box, best_hit_pos);
+        jobject clamped_vec_obj = minecraft::vec3_new(jni, clamped_hit_pos);
+        jobject entity_mop = minecraft::mop_new_entity_hit(jni, best_entity, clamped_vec_obj);
+        minecraft::mc_set_object_mouse_over(jni, ctx->minecraft, entity_mop);
     }
 }
 
