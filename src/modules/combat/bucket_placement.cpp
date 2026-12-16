@@ -767,6 +767,27 @@ void on_rotation_spoof_query(void* raw_event) noexcept {
     }
 }
 
+bool sequence_holds_aim() noexcept {
+    switch (s_lava_state) {
+        case LavaState::AimPlace:
+        case LavaState::WaitRetrieve:
+        case LavaState::SwitchToEmpty:
+        case LavaState::AimRetrieve:
+            return true;
+        default:
+            break;
+    }
+    switch (s_water_state) {
+        case WaterState::AimPlace:
+        case WaterState::WaitRetrieve:
+        case WaterState::SwitchToEmpty:
+        case WaterState::AimRetrieve:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // --- Post living update: aim logic ---
 
 void on_post_living_update(void* raw_event) noexcept {
@@ -781,6 +802,13 @@ void on_post_living_update(void* raw_event) noexcept {
         tick_lava_aim(ctx);
     } else if (s_water_state != WaterState::Idle) {
         tick_water_aim(ctx);
+    }
+
+    // Keep the server rotation on the block from placement until retrieval,
+    // so the real view is restored only once, at the end of the sequence.
+    if (sequence_holds_aim()) {
+        mc::try_claim_aim_priority(kAimPriority);
+        s_spoof_active = true;
     }
 }
 
