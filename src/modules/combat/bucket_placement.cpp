@@ -20,10 +20,9 @@ namespace {
 constexpr int32_t kItemLavaBucket = 327;
 constexpr int32_t kItemWaterBucket = 326;
 constexpr int32_t kItemBucket = 325;
-constexpr double kWaterPlaceReach = 4.5;
-constexpr uint32_t kWaterAimPriority = 800;
-constexpr float kWaterSettleAngle = 1.5f;
-constexpr int32_t kWaterAimTimeoutTicks = 20;
+constexpr uint32_t kAimPriority = 800;
+constexpr float kSettleAngle = 1.5f;
+constexpr int32_t kAimTimeoutTicks = 20;
 
 bool s_ghost_hand_was_enabled = false;
 
@@ -55,10 +54,11 @@ bool entity_is_burning(events::JniContext* jni, jobject entity) noexcept {
 enum class LavaState : int32_t {
     Idle = 0,
     SwitchToBucket = 1,
-    PlaceLava = 2,
+    AimPlace = 2,
     WaitRetrieve = 3,
-    RetrieveLava = 4,
-    SwitchBack = 5,
+    SwitchToEmpty = 4,
+    AimRetrieve = 5,
+    SwitchBack = 6,
 };
 
 // Water sequence states
@@ -91,6 +91,8 @@ int32_t s_lava_bucket_slot = -1;
 int32_t s_lava_retrieve_ticks = 0;
 int32_t s_lava_cooldown_ticks = 0;
 int32_t s_lava_step_delay = 0;
+mc::Vec3i s_lava_target_block{0, 0, 0};
+mc::Vec3i s_lava_place_block{0, 0, 0};
 
 WaterState s_water_state = WaterState::Idle;
 int32_t s_water_saved_slot = -1;
@@ -98,11 +100,11 @@ int32_t s_water_bucket_slot = -1;
 int32_t s_water_retrieve_ticks = 0;
 int32_t s_water_cooldown_ticks = 0;
 int32_t s_water_step_delay = 0;
-int32_t s_water_aim_ticks = 0;
+int32_t s_aim_ticks = 0;
 
-// Rotation spoof state for water placement
-bool s_water_spoof_active = false;
-bool s_water_armed = false;
+// Rotation spoof state, shared: lava and water sequences never run together
+bool s_spoof_active = false;
+bool s_armed = false;
 mc::Vec3i s_water_target_block{0, 0, 0};
 mc::Vec3i s_water_place_block{0, 0, 0};
 
@@ -132,7 +134,7 @@ struct BucketPlacementModule {
 
     BucketPlacementModule() noexcept {
         base.name = "Bucket Placement";
-        base.description = "Places lava at target's feet and water under yourself.";
+        base.description = "Aims and places lava at target's feet, and water under yourself.";
         base.category = events::ModuleCategory::Combat;
         base.enabled = false;
         base.flags = events::kModuleFlagNone;
@@ -215,6 +217,9 @@ void reset_lava_state() noexcept {
     s_lava_bucket_slot = -1;
     s_lava_retrieve_ticks = 0;
     s_lava_step_delay = 0;
+    s_aim_ticks = 0;
+    s_spoof_active = false;
+    s_armed = false;
 }
 
 void reset_water_state() noexcept {
@@ -223,9 +228,9 @@ void reset_water_state() noexcept {
     s_water_bucket_slot = -1;
     s_water_retrieve_ticks = 0;
     s_water_step_delay = 0;
-    s_water_aim_ticks = 0;
-    s_water_spoof_active = false;
-    s_water_armed = false;
+    s_aim_ticks = 0;
+    s_spoof_active = false;
+    s_armed = false;
 }
 
 void restore_saved_slot(events::GameContext* ctx, int32_t slot) noexcept {
@@ -248,10 +253,45 @@ void abort_sequences(events::GameContext* ctx) noexcept {
     }
 }
 
-void press_use_item(events::JniContext* jni, jobject minecraft) noexcept {
-    jobject settings = mc::mc_get_game_settings(jni, minecraft);
-    jobject use_key = mc::settings_get_key_use_item(jni, settings);
-    mc::key_binding_set_press_time(jni, use_key, 1);
+void press_use_key(events::GameContext* ctx) noexcept {
+    jobject settings = mc::mc_get_game_settings(ctx->jni, ctx->minecraft);
+    jobject use_key = mc::settings_get_key_use_item(ctx->jni, settings);
+    mc::key_binding_increment_press_time(ctx->jni, use_key);
+}
+
+// Queues a spoofed rotation towards point; true once the view has settled on it.
+bool aim_towards(events::GameContext* ctx, const math::Vec3d& point) noexcept {
+    events::JniContext* jni = ctx->jni;
+    const math::Vec3d eye_pos = mc::vec3_to_vec3d(
+        jni, mc::living_get_position_eyes(jni, ctx->local_player));
+    const math::Vec2f cur_rot = math::vec2_add(
+        mc::entity_get_rotation(jni, ctx->local_player),
+        mc::get_pending_aim_rotation_delta());
+
+    const math::Vec2f desired = math::calc_yaw_pitch(eye_pos, point);
+    const math::Vec2f delta = {
+        math::wrap_degrees_180(desired.x - cur_rot.x),
+        desired.y - cur_rot.y
+    };
+
+    mc::queue_aim_rotation_delta(delta);
+    s_spoof_active = true;
+
+    const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
+    const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
+    return abs_dy < kSettleAngle && abs_dp < kSettleAngle;
+}
+
+bool solid_block_below(events::GameContext* ctx, jobject entity, mc::Vec3i* out) noexcept {
+    events::JniContext* jni = ctx->jni;
+    const math::Vec3d pos = mc::entity_get_position(jni, entity);
+    const int32_t bx = static_cast<int32_t>(std::floor(pos.x));
+    const int32_t by = static_cast<int32_t>(std::floor(pos.y)) - 1;
+    const int32_t bz = static_cast<int32_t>(std::floor(pos.z));
+    jobject block = mc::world_get_block(jni, ctx->world, bx, by, bz);
+    if (block == nullptr || mc::block_get_id(jni, block) == 0) return false;
+    *out = {bx, by, bz};
+    return true;
 }
 
 // --- Lava attack trigger ---
@@ -278,14 +318,8 @@ void on_post_attack_or_use_entity(void* raw_event) noexcept {
         if (hurt_time < 8) return;
     }
 
-    const math::Vec3d target_pos = mc::entity_get_position(jni, target);
-    const int32_t bx = static_cast<int32_t>(std::floor(target_pos.x));
-    const int32_t by = static_cast<int32_t>(std::floor(target_pos.y)) - 1;
-    const int32_t bz = static_cast<int32_t>(std::floor(target_pos.z));
-    jobject block_below = mc::world_get_block(jni, ctx->world, bx, by, bz);
-    if (block_below == nullptr) return;
-    const int32_t block_id = mc::block_get_id(jni, block_below);
-    if (block_id == 0) return;
+    mc::Vec3i below{};
+    if (!solid_block_below(ctx, target, &below)) return;
 
     const int32_t lava_slot = find_item_slot(jni, ctx->local_player, kItemLavaBucket);
     if (lava_slot == -1) return;
@@ -295,19 +329,17 @@ void on_post_attack_or_use_entity(void* raw_event) noexcept {
     jobject inv = mc::player_get_inventory(jni, ctx->local_player);
     s_lava_saved_slot = mc::inv_player_get_current_item(jni, inv);
     s_lava_bucket_slot = lava_slot;
+    s_lava_target_block = below;
+    s_lava_place_block = {below.x, below.y + 1, below.z};
 
     enable_ghost_hand(ctx);
 
-    if (s_lava_saved_slot == lava_slot) {
-        s_lava_state = LavaState::PlaceLava;
-    } else {
-        s_lava_state = LavaState::SwitchToBucket;
-    }
+    s_lava_state = (s_lava_saved_slot == lava_slot) ? LavaState::AimPlace : LavaState::SwitchToBucket;
 }
 
-// --- Lava state machine tick ---
+// --- Lava aim (in on_post_living_update) ---
 
-void tick_lava(events::GameContext* ctx) noexcept {
+void tick_lava_aim(events::GameContext* ctx) noexcept {
     events::JniContext* jni = ctx->jni;
 
     if (s_lava_step_delay > 0) {
@@ -315,19 +347,40 @@ void tick_lava(events::GameContext* ctx) noexcept {
         return;
     }
 
+    if (s_lava_state == LavaState::AimPlace || s_lava_state == LavaState::AimRetrieve) {
+        if (++s_aim_ticks > kAimTimeoutTicks) {
+            s_lava_state = LavaState::SwitchBack;
+            return;
+        }
+    }
+
     switch (s_lava_state) {
         case LavaState::SwitchToBucket: {
             jobject inv = mc::player_get_inventory(jni, ctx->local_player);
             mc::inv_player_set_current_item(jni, inv, s_lava_bucket_slot);
-            s_lava_state = LavaState::PlaceLava;
+            s_lava_state = LavaState::AimPlace;
             s_lava_step_delay = 1;
             break;
         }
 
-        case LavaState::PlaceLava: {
-            press_use_item(jni, ctx->minecraft);
-            s_lava_retrieve_ticks = static_cast<int32_t>(s_mod.retrieve_delay.value);
-            s_lava_state = LavaState::WaitRetrieve;
+        case LavaState::AimPlace: {
+            if (!mc::try_claim_aim_priority(kAimPriority)) return;
+
+            // Follow the target's feet while it is knocked back.
+            events::TargetTracker* tracker = ctx->target_tracker;
+            mc::Vec3i below{};
+            if (tracker != nullptr && tracker->target_entity != nullptr &&
+                !mc::entity_is_dead(jni, tracker->target_entity) &&
+                solid_block_below(ctx, tracker->target_entity, &below)) {
+                s_lava_target_block = below;
+                s_lava_place_block = {below.x, below.y + 1, below.z};
+            }
+
+            const math::Vec3d top_face = math::make_vec3(
+                static_cast<double>(s_lava_target_block.x) + 0.5,
+                static_cast<double>(s_lava_target_block.y) + 1.0 - 0.02,
+                static_cast<double>(s_lava_target_block.z) + 0.5);
+            s_armed = aim_towards(ctx, top_face);
             break;
         }
 
@@ -338,43 +391,87 @@ void tick_lava(events::GameContext* ctx) noexcept {
             }
             const int32_t empty_slot = find_item_slot(jni, ctx->local_player, kItemBucket);
             if (empty_slot == -1) {
-                // Placement failed: pressing use again would place a second lava block.
+                // Placement failed: clicking again would place a second lava block.
                 s_lava_state = LavaState::SwitchBack;
                 break;
             }
             jobject inv = mc::player_get_inventory(jni, ctx->local_player);
-            const int32_t cur = mc::inv_player_get_current_item(jni, inv);
-            if (cur != empty_slot) {
+            if (mc::inv_player_get_current_item(jni, inv) != empty_slot) {
                 mc::inv_player_set_current_item(jni, inv, empty_slot);
                 s_lava_bucket_slot = empty_slot;
                 s_lava_step_delay = 1;
+                s_lava_state = LavaState::SwitchToEmpty;
+                return;
             }
-            s_lava_state = LavaState::RetrieveLava;
+            s_lava_state = LavaState::AimRetrieve;
             break;
         }
 
-        case LavaState::RetrieveLava: {
-            press_use_item(jni, ctx->minecraft);
-            s_lava_state = LavaState::SwitchBack;
-            s_lava_step_delay = 1;
+        case LavaState::SwitchToEmpty: {
+            s_lava_state = LavaState::AimRetrieve;
             break;
         }
 
-        case LavaState::SwitchBack: {
-            restore_ghost_hand(ctx);
-            if (s_lava_saved_slot != -1) {
-                jobject inv = mc::player_get_inventory(jni, ctx->local_player);
-                mc::inv_player_set_current_item(jni, inv, s_lava_saved_slot);
-            }
-            mc::release_hotbar_lock(&s_mod.base);
-            s_lava_cooldown_ticks = static_cast<int32_t>(s_mod.cooldown.value);
-            reset_lava_state();
+        case LavaState::AimRetrieve: {
+            if (!mc::try_claim_aim_priority(kAimPriority)) return;
+            const math::Vec3d center = math::make_vec3(
+                static_cast<double>(s_lava_place_block.x) + 0.5,
+                static_cast<double>(s_lava_place_block.y) + 0.5,
+                static_cast<double>(s_lava_place_block.z) + 0.5);
+            s_armed = aim_towards(ctx, center);
             break;
         }
 
         default:
             break;
     }
+}
+
+// --- Lava click (in on_game_tick, after rotation has been applied) ---
+
+void tick_lava_click(events::GameContext* ctx) noexcept {
+    if (!s_armed) return;
+    s_armed = false;
+
+    events::JniContext* jni = ctx->jni;
+
+    if (s_lava_state == LavaState::AimPlace) {
+        jobject mop = mc::mc_get_object_mouse_over(jni, ctx->minecraft);
+        if (mop == nullptr) return;
+        const int32_t mop_type = mc::mop_get_type_ordinal(jni, mop);
+        // An entity in the crosshair is fine: the bucket does its own block raytrace.
+        if (mop_type == 1) {
+            const mc::Vec3i hit = mc::mop_get_block_pos_vec3i(jni, mop);
+            if (hit.x != s_lava_target_block.x ||
+                hit.y != s_lava_target_block.y ||
+                hit.z != s_lava_target_block.z) {
+                return;
+            }
+        } else if (mop_type != 2) {
+            return;
+        }
+
+        press_use_key(ctx);
+        s_lava_retrieve_ticks = static_cast<int32_t>(s_mod.retrieve_delay.value);
+        s_aim_ticks = 0;
+        s_lava_state = LavaState::WaitRetrieve;
+    } else if (s_lava_state == LavaState::AimRetrieve) {
+        press_use_key(ctx);
+        s_lava_state = LavaState::SwitchBack;
+        s_lava_step_delay = 1;
+    }
+}
+
+void finish_lava(events::GameContext* ctx) noexcept {
+    if (s_lava_step_delay > 0) {
+        --s_lava_step_delay;
+        return;
+    }
+    restore_ghost_hand(ctx);
+    restore_saved_slot(ctx, s_lava_saved_slot);
+    mc::release_hotbar_lock(&s_mod.base);
+    s_lava_cooldown_ticks = static_cast<int32_t>(s_mod.cooldown.value);
+    reset_lava_state();
 }
 
 // --- Water self-extinguish trigger ---
@@ -457,7 +554,7 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
     }
 
     if (s_water_state == WaterState::AimPlace || s_water_state == WaterState::AimRetrieve) {
-        if (++s_water_aim_ticks > kWaterAimTimeoutTicks) {
+        if (++s_aim_ticks > kAimTimeoutTicks) {
             if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] %s timed out, abort", water_state_name(s_water_state));
             s_water_state = WaterState::SwitchBack;
             return;
@@ -480,7 +577,7 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
         }
 
         case WaterState::AimPlace: {
-            if (!mc::try_claim_aim_priority(kWaterAimPriority)) {
+            if (!mc::try_claim_aim_priority(kAimPriority)) {
                 if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] AimPlace: priority denied");
                 return;
             }
@@ -503,12 +600,12 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
             };
 
             mc::queue_aim_rotation_delta(delta);
-            s_water_spoof_active = true;
+            s_spoof_active = true;
 
             const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
             const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
-            if (abs_dy < kWaterSettleAngle && abs_dp < kWaterSettleAngle) {
-                s_water_armed = true;
+            if (abs_dy < kSettleAngle && abs_dp < kSettleAngle) {
+                s_armed = true;
             }
 
             if (dbg) {
@@ -517,7 +614,7 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
                     eye_pos.x, eye_pos.y, eye_pos.z, aim_x, aim_y, aim_z);
                 mc::print_client_chat(jni,
                     "\xC2\xA7" "b[Water/aim]  rot=(%.1f,%.1f) desired=(%.1f,%.1f) delta=(%.2f,%.2f) armed=%d",
-                    cur_rot.x, cur_rot.y, desired.x, desired.y, delta.x, delta.y, s_water_armed ? 1 : 0);
+                    cur_rot.x, cur_rot.y, desired.x, desired.y, delta.x, delta.y, s_armed ? 1 : 0);
             }
             break;
         }
@@ -558,7 +655,7 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
         }
 
         case WaterState::AimRetrieve: {
-            if (!mc::try_claim_aim_priority(kWaterAimPriority)) {
+            if (!mc::try_claim_aim_priority(kAimPriority)) {
                 if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] AimRetrieve: priority denied");
                 return;
             }
@@ -581,18 +678,18 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
             };
 
             mc::queue_aim_rotation_delta(delta);
-            s_water_spoof_active = true;
+            s_spoof_active = true;
 
             const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
             const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
-            if (abs_dy < kWaterSettleAngle && abs_dp < kWaterSettleAngle) {
-                s_water_armed = true;
+            if (abs_dy < kSettleAngle && abs_dp < kSettleAngle) {
+                s_armed = true;
             }
 
             if (dbg) {
                 mc::print_client_chat(jni,
                     "\xC2\xA7" "b[Water/aim] AimRetrieve delta=(%.2f,%.2f) armed=%d",
-                    delta.x, delta.y, s_water_armed ? 1 : 0);
+                    delta.x, delta.y, s_armed ? 1 : 0);
             }
             break;
         }
@@ -605,8 +702,8 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
 // --- Water click (in on_game_tick, after rotation has been applied) ---
 
 void tick_water_click(events::GameContext* ctx) noexcept {
-    if (!s_water_armed) return;
-    s_water_armed = false;
+    if (!s_armed) return;
+    s_armed = false;
 
     events::JniContext* jni = ctx->jni;
     const bool dbg = s_mod.debug_water.value;
@@ -637,12 +734,10 @@ void tick_water_click(events::GameContext* ctx) noexcept {
 
         if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "a[Water/click] AimPlace HIT -> placing water");
 
-        jobject settings = mc::mc_get_game_settings(jni, ctx->minecraft);
-        jobject use_key = mc::settings_get_key_use_item(jni, settings);
-        mc::key_binding_increment_press_time(jni, use_key);
+        press_use_key(ctx);
 
         s_water_retrieve_ticks = static_cast<int32_t>(s_mod.retrieve_delay.value);
-        s_water_aim_ticks = 0;
+        s_aim_ticks = 0;
         s_water_state = WaterState::WaitRetrieve;
     } else if (s_water_state == WaterState::AimRetrieve) {
         if (dbg) {
@@ -655,9 +750,7 @@ void tick_water_click(events::GameContext* ctx) noexcept {
             }
         }
 
-        jobject settings = mc::mc_get_game_settings(jni, ctx->minecraft);
-        jobject use_key = mc::settings_get_key_use_item(jni, settings);
-        mc::key_binding_increment_press_time(jni, use_key);
+        press_use_key(ctx);
 
         s_water_state = WaterState::SwitchBack;
         s_water_step_delay = 1;
@@ -667,26 +760,28 @@ void tick_water_click(events::GameContext* ctx) noexcept {
 // --- Rotation spoof query ---
 
 void on_rotation_spoof_query(void* raw_event) noexcept {
-    if (s_water_spoof_active) {
+    if (s_spoof_active) {
         auto* ev = static_cast<events::RotationSpoofEvent*>(raw_event);
         ev->active = true;
         ev->move_fix = true;
     }
 }
 
-// --- Post living update: water aim logic ---
+// --- Post living update: aim logic ---
 
 void on_post_living_update(void* raw_event) noexcept {
     auto* ev = static_cast<events::ContextEvent*>(raw_event);
     events::GameContext* ctx = ev->ctx;
 
-    s_water_spoof_active = false;
-    s_water_armed = false;
+    s_spoof_active = false;
+    s_armed = false;
 
     if (!ctx->in_game_focus) return;
-    if (s_water_state == WaterState::Idle) return;
-
-    tick_water_aim(ctx);
+    if (s_lava_state != LavaState::Idle) {
+        tick_lava_aim(ctx);
+    } else if (s_water_state != WaterState::Idle) {
+        tick_water_aim(ctx);
+    }
 }
 
 // --- Main game tick ---
@@ -704,7 +799,8 @@ void on_game_tick(void* raw_event) noexcept {
     }
 
     if (s_lava_state != LavaState::Idle) {
-        tick_lava(ctx);
+        tick_lava_click(ctx);
+        if (s_lava_state == LavaState::SwitchBack) finish_lava(ctx);
         return;
     }
 
