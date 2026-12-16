@@ -81,8 +81,9 @@ public class SlinkyChannelHandler extends ChannelDuplexHandler implements Runnab
                 case 1:
                     return;
                 case 2:
+                    // Dropped: keep releasing the packets queued behind it.
                     this.in.removeFirst();
-                    return;
+                    continue;
                 default:
                     ChannelHandlerContext ctx = (ChannelHandlerContext) queued[0];
                     ctx.fireChannelRead(packet);
@@ -104,8 +105,9 @@ public class SlinkyChannelHandler extends ChannelDuplexHandler implements Runnab
                 case 1:
                     break loop;
                 case 2:
+                    // Dropped: keep going, and still flush the packets already written below.
                     this.out.removeFirst();
-                    return;
+                    continue;
                 default:
                     ChannelHandlerContext ctx = (ChannelHandlerContext) queued[0];
                     ChannelPromise promise = (ChannelPromise) queued[2];

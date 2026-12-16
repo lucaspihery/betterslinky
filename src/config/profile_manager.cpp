@@ -418,13 +418,19 @@ bool KeybindMap::dispatch(uint32_t key_code, bool pressed) const noexcept {
     }
     KeybindBucket key{};
     key.key_code = static_cast<int32_t>(key_code);
-    const auto* bucket = static_cast<const KeybindBucket*>(
-        std::bsearch(&key, buckets, count, sizeof(KeybindBucket), compare_bucket_keycode));
-    if (bucket == nullptr || bucket->count == 0) {
-        return false;
-    }
     bool handled = false;
-    for (size_t i = 0; i < bucket->count; ++i) {
+    // A trigger callback may unbind keys (a profile that fails to load drops its bind), which moves
+    // or frees the bucket array: look the bucket up again before each target instead of keeping a
+    // pointer into it across the callback.
+    for (size_t i = 0;; ++i) {
+        if (buckets == nullptr || count == 0) {
+            break;
+        }
+        const auto* bucket = static_cast<const KeybindBucket*>(
+            std::bsearch(&key, buckets, count, sizeof(KeybindBucket), compare_bucket_keycode));
+        if (bucket == nullptr || i >= bucket->count) {
+            break;
+        }
         if (on_trigger(bucket->targets[i], key_code, pressed)) {
             handled = true;
         }

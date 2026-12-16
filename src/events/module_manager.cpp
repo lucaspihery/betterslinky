@@ -142,11 +142,53 @@ void ModuleManager::shutdown() noexcept {
     pending_disable_count = 0;
 }
 
+namespace {
+
+// Removes `mod` from a pending queue, keeping the order of the other entries.
+bool remove_pending(Module** queue, size_t* count, const Module* mod) noexcept {
+    for (size_t i = 0; i < *count; ++i) {
+        if (queue[i] == mod) {
+            std::memmove(queue + i, queue + i + 1, sizeof(Module*) * (*count - i - 1));
+            --*count;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_pending(Module* const* queue, size_t count, const Module* mod) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        if (queue[i] == mod) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Removes the first `n` (already processed) entries of a pending queue.
+void drop_processed(Module** queue, size_t* count, size_t n) noexcept {
+    std::memmove(queue, queue + n, sizeof(Module*) * (*count - n));
+    *count -= n;
+}
+
+} // namespace
+
+// The latest request wins: a request cancels a pending opposite request from the same frame, so a
+// quick press/release of a hold-mode key (or a toggle then untoggle before the next flush) never
+// leaves the module in the wrong state. A queued entry is only cancelled while the module is still
+// in its old state, so entries already applied by an ongoing flush are never touched.
 bool ModuleManager::request_set_enabled(Module* mod, bool enable) noexcept {
-    if (mod == nullptr || mod->enabled == enable) {
+    if (mod == nullptr) {
         return true;
     }
     if (!enable) {
+        if (!mod->enabled) {
+            remove_pending(pending_enable, &pending_enable_count, mod);
+            return true;
+        }
+        if (is_pending(pending_disable, pending_disable_count, mod)) {
+            return true;
+        }
         PreModuleDisableEvent pre_ev{};
         pre_ev.id = kEventPreModuleDisable;
         pre_ev.module = mod;
@@ -155,20 +197,15 @@ bool ModuleManager::request_set_enabled(Module* mod, bool enable) noexcept {
         if (pre_ev.cancel_disable) {
             return false;
         }
-        // Avoid duplicate queue entries if toggled repeatedly within one tick
-        for (size_t i = 0; i < pending_disable_count; ++i) {
-            if (pending_disable[i] == mod) {
-                return true;
-            }
-        }
         pending_disable[pending_disable_count++] = mod;
     } else {
-        for (size_t i = 0; i < pending_enable_count; ++i) {
-            if (pending_enable[i] == mod) {
-                return true;
-            }
+        if (mod->enabled) {
+            remove_pending(pending_disable, &pending_disable_count, mod);
+            return true;
         }
-        pending_enable[pending_enable_count++] = mod;
+        if (!is_pending(pending_enable, pending_enable_count, mod)) {
+            pending_enable[pending_enable_count++] = mod;
+        }
     }
     return true;
 }
@@ -192,9 +229,12 @@ void ModuleManager::rebuild_event_callbacks(uint64_t dirty_event_mask) noexcept 
 }
 
 void ModuleManager::flush_pending_toggles(GameContext* ctx, OnModuleDisabledCleanupFn on_disabled_cleanup) noexcept {
+    // Requests made by the ModuleStateChanged callbacks below land after `n` and stay queued for the
+    // next flush instead of being dropped when the processed entries are removed.
     if (pending_enable_count > 0) {
+        const size_t n = pending_enable_count;
         uint64_t dirty_mask = 0;
-        for (size_t i = 0; i < pending_enable_count; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             Module* mod = pending_enable[i];
             mod->enabled = true;
             for (uint32_t ev = 0; ev < kEventCount; ++ev) {
@@ -205,7 +245,7 @@ void ModuleManager::flush_pending_toggles(GameContext* ctx, OnModuleDisabledClea
         }
         rebuild_event_callbacks(dirty_mask);
 
-        for (size_t i = 0; i < pending_enable_count; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             ModuleStateChangedEvent state_ev{};
             state_ev.id = kEventModuleStateChanged;
             state_ev.ctx = ctx;
@@ -213,12 +253,13 @@ void ModuleManager::flush_pending_toggles(GameContext* ctx, OnModuleDisabledClea
             state_ev.enabled = true;
             dispatch(&state_ev);
         }
-        pending_enable_count = 0;
+        drop_processed(pending_enable, &pending_enable_count, n);
     }
 
     if (pending_disable_count > 0) {
+        const size_t n = pending_disable_count;
         uint64_t dirty_mask = 0;
-        for (size_t i = 0; i < pending_disable_count; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             Module* mod = pending_disable[i];
             mod->enabled = false;
             for (uint32_t ev = 0; ev < kEventCount; ++ev) {
@@ -228,7 +269,7 @@ void ModuleManager::flush_pending_toggles(GameContext* ctx, OnModuleDisabledClea
             }
         }
 
-        for (size_t i = 0; i < pending_disable_count; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             Module* mod = pending_disable[i];
             ModuleStateChangedEvent state_ev{};
             state_ev.id = kEventModuleStateChanged;
@@ -242,7 +283,7 @@ void ModuleManager::flush_pending_toggles(GameContext* ctx, OnModuleDisabledClea
         }
 
         rebuild_event_callbacks(dirty_mask);
-        pending_disable_count = 0;
+        drop_processed(pending_disable, &pending_disable_count, n);
     }
 }
 
