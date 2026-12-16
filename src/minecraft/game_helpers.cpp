@@ -865,7 +865,7 @@ bool update_target_tracker(events::GameContext* ctx, events::TargetTracker* trac
     events::JniContext* jni = ctx->jni;
     JNIEnv* env = jni->env;
 
-    if (ctx->world == nullptr) {
+    if (ctx->world == nullptr || ctx->local_player == nullptr) {
         if (tracker->target_entity != nullptr) {
             env->DeleteGlobalRef(tracker->target_entity);
         }
@@ -917,7 +917,8 @@ bool update_target_tracker(events::GameContext* ctx, events::TargetTracker* trac
     jobject best_entity = nullptr;
     double best_dist_sq = 225.0;
 
-    for (int32_t i = 0; i < java_list_size(jni, player_list); ++i) {
+    const int32_t player_count = java_list_size(jni, player_list);
+    for (int32_t i = 0; i < player_count; ++i) {
         jobject candidate = java_list_get(jni, player_list, i);
         if (env->IsSameObject(ctx->local_player, candidate) ||
             player_has_tag_flags(jni, candidate, kPlayerTagExcludedMask) ||
@@ -935,7 +936,7 @@ bool update_target_tracker(events::GameContext* ctx, events::TargetTracker* trac
             const math::Vec2f aim_angles = math::calc_yaw_pitch(eye_pos, cand_pos);
             const float dyaw = math::wrap_degrees_180(aim_angles.x - player_rot.x);
             const float dpitch = aim_angles.y - player_rot.y;
-            if ((dyaw * dyaw + dpitch + dpitch) <= 4900.0f) {
+            if ((dyaw * dyaw + dpitch * dpitch) <= 4900.0f) {
                 best_dist_sq = dist_sq;
                 best_entity = candidate;
             }

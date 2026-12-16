@@ -33,6 +33,10 @@ BOOL CALLBACK enum_process_window_cb(HWND hwnd, LPARAM lparam) noexcept {
     return TRUE;
 }
 
+void free_profile_bind_name(void* name) noexcept {
+    std::free(name);
+}
+
 } // namespace
 
 ClientRuntime& runtime() noexcept {
@@ -129,7 +133,9 @@ int initialize_client(HMODULE dll_module) noexcept {
         return fail_and_detach(1005);
     }
 
-    rt.profile_keybinds = config::KeybindMap::create(&on_trigger_profile_keybind, nullptr, false);
+    // Profile binds own a copy of the profile name (see on_set_profile_keybind): free it when the bind
+    // is replaced, removed or the map is destroyed.
+    rt.profile_keybinds = config::KeybindMap::create(&on_trigger_profile_keybind, &free_profile_bind_name, false);
     rt.module_keybinds = config::KeybindMap::create(&on_trigger_module_keybind, nullptr, true);
     if (rt.profile_keybinds == nullptr || rt.module_keybinds == nullptr) {
         return fail_and_detach(1005);

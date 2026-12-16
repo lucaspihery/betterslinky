@@ -41,6 +41,33 @@ void build_game_context(
     out_ctx->target_tracker = &rt.target_tracker;
 }
 
+// Holds an exception thrown by the original Minecraft method so the hook can still run the JNI calls
+// it needs to restore state (calling JNI with a pending exception is undefined behaviour), then
+// rethrows it when the scope ends so it propagates to the Java caller as if the hook were not there.
+class HeldJavaException {
+public:
+    explicit HeldJavaException(JNIEnv* env) noexcept : env_(env) {
+        if (env_->ExceptionCheck() != JNI_FALSE) {
+            exception_ = env_->ExceptionOccurred();
+            env_->ExceptionClear();
+        }
+    }
+    ~HeldJavaException() {
+        if (exception_ != nullptr) {
+            env_->Throw(exception_);
+            env_->DeleteLocalRef(exception_);
+        }
+    }
+    HeldJavaException(const HeldJavaException&) = delete;
+    HeldJavaException& operator=(const HeldJavaException&) = delete;
+
+    bool held() const noexcept { return exception_ != nullptr; }
+
+private:
+    JNIEnv* env_;
+    jthrowable exception_ = nullptr;
+};
+
 } // namespace
 
 const bytecode::HookCallbacks& get_jni_hook_callbacks() noexcept {
@@ -219,6 +246,9 @@ void JNICALL hook_update_display(JNIEnv* env, jclass cls) noexcept {
 
     core::dispatch_frame_update(&ctx, timer, now);
     minecraft::lwjgl_display_update(&jni);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        return;  // Let it propagate; the unload request is handled on the next frame.
+    }
 
     if (modules::gui_is_unload_confirmed()) {
         config::save_global_settings(&rt.module_manager, rt.profile_registry);
@@ -254,6 +284,9 @@ void JNICALL hook_invalidate_chunk(
     events::JniContext jni{rt.mappings, env};
 
     minecraft::world_mark_block_range_for_render_update(&jni, world, min_x, min_y, min_z, max_x, max_y, max_z);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        return;
+    }
 
     events::WorldBlockUpdateEvent ev{};
     ev.id = events::kEventWorldBlockUpdate;
@@ -333,6 +366,9 @@ void JNICALL hook_move_flying(
     rt.module_manager.dispatch(&ev);
 
     minecraft::entity_move_flying(&jni, player, ev.move_strafe, ev.move_forward, ev.friction);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        return;
+    }
 
     ev.id = events::kEventPostMoveWithHeading;
     rt.module_manager.dispatch(&ev);
@@ -366,6 +402,9 @@ void JNICALL hook_click_mouse(JNIEnv* env, jclass cls, jobject mc) noexcept {
 
     if (!ev.cancelled) {
         minecraft::mc_click_mouse(&jni, mc);
+        if (env->ExceptionCheck() != JNI_FALSE) {
+            return;
+        }
         ev.id = events::kEventPostAttackOrUseEntity;
         rt.module_manager.dispatch(&ev);
     }
@@ -390,6 +429,7 @@ void JNICALL hook_orient_camera(
         minecraft::post_living_update_restore_rotation(&jni, player);
         minecraft::swap_render_spoof_rotations(&jni, player, true);
         minecraft::entity_renderer_orient_camera(&jni, entity_renderer, partial_ticks);
+        const HeldJavaException held{env};
         minecraft::swap_render_spoof_rotations(&jni, player, false);
     } else {
         minecraft::entity_renderer_orient_camera(&jni, entity_renderer, partial_ticks);
@@ -408,6 +448,9 @@ void JNICALL hook_get_mouse_over(
     events::JniContext jni{rt.mappings, env};
 
     minecraft::entity_renderer_get_mouse_over(&jni, entity_renderer, partial_ticks);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        return;
+    }
 
     uint8_t expected_init = 0;
     if (rt.gl_initialized.compare_exchange_strong(expected_init, 1, std::memory_order_acq_rel)) {
@@ -478,6 +521,7 @@ void JNICALL hook_update_active_render_info(
         minecraft::entity_set_rotation(&jni, local_player, spoof_rot);
         minecraft::entity_set_prev_rotation(&jni, local_player, spoof_rot);
         minecraft::active_render_info_update(&jni, player, third_person_front != JNI_FALSE);
+        const HeldJavaException held{env};
         minecraft::entity_set_rotation(&jni, local_player, saved_rot);
         minecraft::entity_set_prev_rotation(&jni, local_player, saved_prev_rot);
     } else {
@@ -541,9 +585,13 @@ void JNICALL hook_update_entities(JNIEnv* env, jclass cls, jobject world) noexce
     rt.module_manager.dispatch(&ev);
 
     minecraft::world_update_entities(&jni, world);
+    // On an exception, still undo the move fix and rotation spoof below before it propagates.
+    const HeldJavaException held{env};
 
-    ev.id = events::kEventPostLivingUpdate;
-    rt.module_manager.dispatch(&ev);
+    if (!held.held()) {
+        ev.id = events::kEventPostLivingUpdate;
+        rt.module_manager.dispatch(&ev);
+    }
 
     math::Vec2f target_rot = minecraft::is_rotation_spoof_active()
         ? minecraft::get_server_spoof_rotation()
@@ -595,6 +643,9 @@ void JNICALL hook_right_click_mouse(JNIEnv* env, jclass cls, jobject mc) noexcep
 
     if (!ev.cancelled) {
         minecraft::mc_right_click_mouse(&jni, mc);
+        if (env->ExceptionCheck() != JNI_FALSE) {
+            return;
+        }
         ev.id = events::kEventPostAttackOrUseEntity;
         rt.module_manager.dispatch(&ev);
         minecraft::post_place_check_held_block_depleted(&ctx);
@@ -671,6 +722,9 @@ void JNICALL hook_unload_chunk(
     jobject mc = minecraft::mc_get_instance(&jni);
     jobject world = minecraft::mc_get_world(&jni, mc);
     minecraft::chunk_provider_unload_chunk(&jni, chunk_provider, chunk_x, chunk_z);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        return;
+    }
 
     events::WorldBlockUpdateEvent ev{};
     ev.id = events::kEventWorldBlockUpdate;
@@ -754,6 +808,9 @@ void JNICALL hook_update_controller(
     events::JniContext jni{rt.mappings, env};
 
     minecraft::controller_update(&jni, player_controller);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        return;
+    }
 
     jobject mc = minecraft::mc_get_instance(&jni);
     jobject player = minecraft::mc_get_player(&jni, mc);
