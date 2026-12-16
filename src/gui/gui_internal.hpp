@@ -51,6 +51,10 @@ inline NVGcolor color_danger_hover() noexcept {
     return nvgRGBAf(0.93333334f, 0.34509805f, 0.34509805f, 1.0f); // (238, 88, 88)
 }
 
+inline NVGcolor color_success() noexcept {
+    return nvgRGBAf(0.5490196f, 0.9254902f, 0.16862746f, 1.0f); // (140, 236, 43)
+}
+
 inline NVGcolor color_dim_overlay() noexcept {
     return nvgRGBAf(0.1882353f, 0.1882353f, 0.1882353f, 1.0f); // 48/255
 }

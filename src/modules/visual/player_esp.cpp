@@ -9,6 +9,7 @@
 #include "gui/widgets.hpp"
 #include "minecraft/game_helpers.hpp"
 #include "minecraft/mc_wrappers.hpp"
+#include "modules/module_interop.hpp"
 #include "util/math.hpp"
 
 namespace slinky::modules {
@@ -18,7 +19,7 @@ namespace {
 constexpr size_t kMaxCachedPlayers = 100;
 
 constexpr const char* kStyleOptions[2] = {"2D", "3D"};
-constexpr const char* kColorModeOptions[2] = {"Automatic", "Manual"};
+constexpr const char* kColorModeOptions[3] = {"Automatic", "Manual", "GUI accent"};
 
 // Matches 8 corner offsets @ 0x18016D020
 constexpr math::Vec3d kPlayerBoxCorners[8] = {
@@ -54,7 +55,7 @@ config::FloatSetting s_range{
 };
 config::BoolSetting s_hide_friendlies{{}, "Hide friendlies", false, false};
 config::ModeSetting s_color_mode{
-    {}, "Colors", 2, 0, kColorModeOptions, 0, 0, false
+    {}, "Colors", 3, 0, kColorModeOptions, 0, 0, false
 };
 config::ColorSetting s_color_enemies{"Enemy color", {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
 config::ColorSetting s_color_friendlies{"Friendly color", {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
@@ -310,6 +311,8 @@ void on_post_living_update(void* raw_event) noexcept {
             color = minecraft::chat_color_code_to_rgb(code);
         } else if ((tags & (minecraft::kPlayerTagFriend | minecraft::kPlayerTagTeammate)) != 0) {
             color = s_color_friendlies.value;
+        } else if (s_color_mode.value == 2) {
+            color = gui_get_accent_color();
         } else {
             color = s_color_enemies.value;
         }
@@ -348,7 +351,11 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     gui::widgets::render_section_header(gui, renderer, "Customization");
     s_mode.render(gui, renderer);
     s_color_mode.render(gui, renderer);
-    if (s_color_mode.value == 1) {
+    if (s_color_mode.value == 2) {
+        if (!s_hide_friendlies.value) {
+            s_color_friendlies.render(gui, renderer);
+        }
+    } else if (s_color_mode.value == 1) {
         s_color_enemies.render(gui, renderer);
         if (!s_hide_friendlies.value) {
             s_color_friendlies.render(gui, renderer);
