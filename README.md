@@ -1,5 +1,14 @@
 # openslinky
 
+<p align="left">
+  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus&logoColor=white">
+  <img alt="Java 8" src="https://img.shields.io/badge/Java-8-ED8B00?style=flat-square&logo=openjdk&logoColor=white">
+  <img alt="CMake 3.20+" src="https://img.shields.io/badge/CMake-3.20%2B-064F8C?style=flat-square&logo=cmake&logoColor=white">
+  <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows&logoColor=white">
+  <img alt="Minecraft 1.7.10 | 1.8.9" src="https://img.shields.io/badge/Minecraft-1.7.10%20%7C%201.8.9-62B47A?style=flat-square">
+  <img alt="Compiler: MSVC | MinGW-w64" src="https://img.shields.io/badge/compiler-MSVC%20%7C%20MinGW--w64-5C2D91?style=flat-square">
+</p>
+
 **openslinky — Slinky client, but open source.**
 
 - **Reversed from:** `slinky_beta` (`libslinky.dll`, 64-bit Windows PE64 hybrid C++/JNI/JVMTI/OpenGL Minecraft 1.7.10 & 1.8.9 ghost client, `46,087,920` bytes, SHA-256 `cc96a657c49c9aac0da696c3c61cde1b44ec39a0ae08f9a1d2198dc16a13cf81`)
