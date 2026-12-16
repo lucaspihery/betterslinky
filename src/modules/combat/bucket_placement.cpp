@@ -23,6 +23,8 @@ constexpr int32_t kItemBucket = 325;
 constexpr uint32_t kAimPriority = 800;
 constexpr float kSettleAngle = 1.5f;
 constexpr int32_t kAimTimeoutTicks = 20;
+constexpr double kBucketReach = 4.5;
+constexpr int32_t kGroundScanDepth = 3;
 
 bool s_ghost_hand_was_enabled = false;
 
@@ -125,8 +127,13 @@ struct BucketPlacementModule {
     config::FloatSetting max_distance{{}, "Max distance", "%.1f", 0.1f, 0.0f, 1.0f, 6.0f, 4.5f, 4.5f};
     config::FloatSetting retrieve_delay{{}, "Retrieve delay", "%.0f ticks", 1.0f, 0.0f, 1.0f, 20.0f, 3.0f, 3.0f};
     config::FloatSetting cooldown{{}, "Cooldown", "%.0f ticks", 1.0f, 0.0f, 5.0f, 100.0f, 20.0f, 20.0f};
-    config::BoolSetting on_hurt_time{{}, "Place on hurt time", true, true};
+    config::BoolSetting only_on_attack{{}, "Only on attack", false, false};
+    config::FloatSetting fov{{}, "FOV", "%.0f\xC2\xB0", 5.0f, 0.0f, 30.0f, 360.0f, 120.0f, 120.0f};
+    config::BoolSetting require_visible{{}, "Line of sight", true, true};
+    config::BoolSetting on_hurt_time{{}, "Hurt time check", true, true};
+    config::FloatSetting max_hurt_time{{}, "Max hurt time", "%.0f", 1.0f, 0.0f, 0.0f, 10.0f, 3.0f, 3.0f};
     config::BoolSetting require_target_grounded{{}, "Target on ground", true, true};
+    config::FloatSetting ground_tolerance{{}, "Ground tolerance", "%.2f blocks", 0.05f, 0.0f, 0.0f, 1.5f, 0.6f, 0.6f};
     config::BoolSetting require_not_burning{{}, "Target not burning", true, true};
     config::BoolSetting use_ghost_hand{{}, "Ghost Hand", true, true};
     config::BoolSetting anti_self{{}, "Anti self", true, true};
@@ -183,8 +190,6 @@ bool is_target_valid(events::GameContext* ctx, jobject target) noexcept {
     const double dist_sq = math::vec3_dist_sq(player_pos, target_pos);
     const float max_dist = s_mod.max_distance.value;
     if (dist_sq > static_cast<double>(max_dist * max_dist)) return false;
-
-    if (s_mod.require_target_grounded.value && !mc::entity_is_on_ground(jni, target)) return false;
 
     if (s_mod.require_not_burning.value && entity_is_burning(jni, target)) return false;
 
@@ -282,29 +287,62 @@ bool aim_towards(events::GameContext* ctx, const math::Vec3d& point) noexcept {
     return abs_dy < kSettleAngle && abs_dp < kSettleAngle;
 }
 
-bool solid_block_below(events::GameContext* ctx, jobject entity, mc::Vec3i* out) noexcept {
+// First non-air block under the entity (up to kGroundScanDepth deep) and the entity's height above it.
+bool find_ground_below(events::GameContext* ctx, jobject entity, mc::Vec3i* out, double* out_height) noexcept {
     events::JniContext* jni = ctx->jni;
     const math::Vec3d pos = mc::entity_get_position(jni, entity);
     const int32_t bx = static_cast<int32_t>(std::floor(pos.x));
-    const int32_t by = static_cast<int32_t>(std::floor(pos.y)) - 1;
+    const int32_t top_y = static_cast<int32_t>(std::floor(pos.y)) - 1;
     const int32_t bz = static_cast<int32_t>(std::floor(pos.z));
-    jobject block = mc::world_get_block(jni, ctx->world, bx, by, bz);
-    if (block == nullptr || mc::block_get_id(jni, block) == 0) return false;
-    *out = {bx, by, bz};
+    for (int32_t depth = 0; depth < kGroundScanDepth; ++depth) {
+        const int32_t by = top_y - depth;
+        jobject block = mc::world_get_block(jni, ctx->world, bx, by, bz);
+        if (block == nullptr || mc::block_get_id(jni, block) == 0) continue;
+        *out = {bx, by, bz};
+        if (out_height != nullptr) *out_height = pos.y - static_cast<double>(by + 1);
+        return true;
+    }
+    return false;
+}
+
+math::Vec3d eye_position(events::JniContext* jni, jobject living) noexcept {
+    return mc::vec3_to_vec3d(jni, mc::living_get_position_eyes(jni, living));
+}
+
+bool block_top_in_reach(events::GameContext* ctx, const mc::Vec3i& block) noexcept {
+    const math::Vec3d eye = eye_position(ctx->jni, ctx->local_player);
+    const math::Vec3d top = math::make_vec3(
+        static_cast<double>(block.x) + 0.5,
+        static_cast<double>(block.y) + 1.0,
+        static_cast<double>(block.z) + 0.5);
+    return math::vec3_dist_sq(eye, top) <= kBucketReach * kBucketReach;
+}
+
+bool target_in_view(events::GameContext* ctx, jobject target) noexcept {
+    events::JniContext* jni = ctx->jni;
+    const math::Vec3d eye = eye_position(jni, ctx->local_player);
+    const math::Vec3d target_eye = eye_position(jni, target);
+
+    // Compare against the real client view, not a rotation another module is spoofing.
+    const math::Vec2f view = mc::is_rotation_spoof_active()
+        ? mc::get_server_spoof_rotation()
+        : mc::entity_get_rotation(jni, ctx->local_player);
+    const math::Vec2f desired = math::calc_yaw_pitch(eye, target_eye);
+    const float yaw_diff = std::fabs(math::wrap_degrees_180(desired.x - view.x));
+    if (yaw_diff > s_mod.fov.value * 0.5f) return false;
+
+    if (s_mod.require_visible.value && !mc::world_has_line_of_sight(jni, ctx->world, eye, target_eye)) return false;
     return true;
 }
 
 // --- Lava attack trigger ---
 
-void on_post_attack_or_use_entity(void* raw_event) noexcept {
-    auto* ev = static_cast<events::AttackOrUseEntityEvent*>(raw_event);
-    if (!ev->is_attack) return;
+void try_start_lava(events::GameContext* ctx, bool from_attack) noexcept {
     if (!s_mod.enable_lava.value) return;
     if (s_lava_state != LavaState::Idle) return;
     if (s_lava_cooldown_ticks > 0) return;
     if (s_water_state != WaterState::Idle) return;
 
-    events::GameContext* ctx = ev->ctx;
     events::JniContext* jni = ctx->jni;
 
     events::TargetTracker* tracker = ctx->target_tracker;
@@ -312,14 +350,18 @@ void on_post_attack_or_use_entity(void* raw_event) noexcept {
 
     jobject target = tracker->target_entity;
     if (!is_target_valid(ctx, target)) return;
+    if (!from_attack && !target_in_view(ctx, target)) return;
 
     if (s_mod.on_hurt_time.value) {
         const int32_t hurt_time = mc::living_get_hurt_time(jni, target);
-        if (hurt_time < 8) return;
+        if (hurt_time > static_cast<int32_t>(s_mod.max_hurt_time.value)) return;
     }
 
     mc::Vec3i below{};
-    if (!solid_block_below(ctx, target, &below)) return;
+    double height = 0.0;
+    if (!find_ground_below(ctx, target, &below, &height)) return;
+    if (s_mod.require_target_grounded.value && height > static_cast<double>(s_mod.ground_tolerance.value)) return;
+    if (!block_top_in_reach(ctx, below)) return;
 
     const int32_t lava_slot = find_item_slot(jni, ctx->local_player, kItemLavaBucket);
     if (lava_slot == -1) return;
@@ -335,6 +377,13 @@ void on_post_attack_or_use_entity(void* raw_event) noexcept {
     enable_ghost_hand(ctx);
 
     s_lava_state = (s_lava_saved_slot == lava_slot) ? LavaState::AimPlace : LavaState::SwitchToBucket;
+}
+
+void on_post_attack_or_use_entity(void* raw_event) noexcept {
+    auto* ev = static_cast<events::AttackOrUseEntityEvent*>(raw_event);
+    if (!ev->is_attack) return;
+    if (!s_mod.only_on_attack.value) return;
+    try_start_lava(ev->ctx, true);
 }
 
 // --- Lava aim (in on_post_living_update) ---
@@ -371,7 +420,7 @@ void tick_lava_aim(events::GameContext* ctx) noexcept {
             mc::Vec3i below{};
             if (tracker != nullptr && tracker->target_entity != nullptr &&
                 !mc::entity_is_dead(jni, tracker->target_entity) &&
-                solid_block_below(ctx, tracker->target_entity, &below)) {
+                find_ground_below(ctx, tracker->target_entity, &below, nullptr)) {
                 s_lava_target_block = below;
                 s_lava_place_block = {below.x, below.y + 1, below.z};
             }
@@ -855,7 +904,11 @@ void on_game_tick(void* raw_event) noexcept {
         return;
     }
 
+    // Putting yourself out takes priority over attacking.
     try_start_water(ctx);
+    if (s_water_state == WaterState::Idle && !s_mod.only_on_attack.value) {
+        try_start_lava(ctx, false);
+    }
 }
 
 void on_module_state_changed(void* raw_event) noexcept {
@@ -877,11 +930,18 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_mod.retrieve_delay.render(gui, renderer);
     s_mod.cooldown.render(gui, renderer);
 
-    gui::widgets::render_section_header(gui, renderer, "Lava Timing");
+    gui::widgets::render_section_header(gui, renderer, "Lava Trigger");
+    s_mod.only_on_attack.render(gui, renderer);
+    if (!s_mod.only_on_attack.value) {
+        s_mod.fov.render(gui, renderer);
+        s_mod.require_visible.render(gui, renderer);
+    }
     s_mod.on_hurt_time.render(gui, renderer);
+    if (s_mod.on_hurt_time.value) s_mod.max_hurt_time.render(gui, renderer);
 
     gui::widgets::render_section_header(gui, renderer, "Lava Safety");
     s_mod.require_target_grounded.render(gui, renderer);
+    if (s_mod.require_target_grounded.value) s_mod.ground_tolerance.render(gui, renderer);
     s_mod.require_not_burning.render(gui, renderer);
     s_mod.anti_self.render(gui, renderer);
 
@@ -898,8 +958,13 @@ void visit_config(config::ConfigArchive* archive) noexcept {
     s_mod.max_distance.visit(archive, "max_distance");
     s_mod.retrieve_delay.visit(archive, "retrieve_delay");
     s_mod.cooldown.visit(archive, "cooldown");
+    s_mod.only_on_attack.visit(archive, "only_on_attack");
+    s_mod.fov.visit(archive, "fov");
+    s_mod.require_visible.visit(archive, "require_visible");
     s_mod.on_hurt_time.visit(archive, "on_hurt_time");
+    s_mod.max_hurt_time.visit(archive, "max_hurt_time");
     s_mod.require_target_grounded.visit(archive, "require_target_grounded");
+    s_mod.ground_tolerance.visit(archive, "ground_tolerance");
     s_mod.require_not_burning.visit(archive, "require_not_burning");
     s_mod.use_ghost_hand.visit(archive, "use_ghost_hand");
     s_mod.anti_self.visit(archive, "anti_self");
