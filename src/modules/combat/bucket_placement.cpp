@@ -23,6 +23,7 @@ constexpr int32_t kItemBucket = 325;
 constexpr double kWaterPlaceReach = 4.5;
 constexpr uint32_t kWaterAimPriority = 800;
 constexpr float kWaterSettleAngle = 1.5f;
+constexpr int32_t kWaterAimTimeoutTicks = 20;
 
 bool s_ghost_hand_was_enabled = false;
 
@@ -30,19 +31,20 @@ bool s_ghost_hand_was_enabled = false;
 jmethodID s_mid_entity_is_burning = nullptr;
 bool s_is_burning_resolved = false;
 
-jmethodID resolve_is_burning_method(JNIEnv* env, jclass cls_entity) noexcept {
-    static const char* const names[] = {"isBurning", "func_70027_ad", "ag", "ae"};
-    for (const char* name : names) {
-        jmethodID mid = env->GetMethodID(cls_entity, name, "()Z");
-        if (mid != nullptr) return mid;
-        env->ExceptionClear();
-    }
-    return nullptr;
+// Obfuscated names sit next to isSneaking/isSprinting (1.7.10: an/ao, 1.8.9: av/aw).
+jmethodID resolve_is_burning_method(JNIEnv* env, const mc::Mappings* m) noexcept {
+    const char* vanilla = (m->version == 0) ? "al" : "at";
+    const char* name = vanilla;
+    if (m->mapping_flavor == 1) name = "isBurning";
+    else if (m->mapping_flavor == 2) name = "func_70027_ad";
+    jmethodID mid = env->GetMethodID(m->cls_entity, name, "()Z");
+    if (mid == nullptr) env->ExceptionClear();
+    return mid;
 }
 
 bool entity_is_burning(events::JniContext* jni, jobject entity) noexcept {
     if (!s_is_burning_resolved) {
-        s_mid_entity_is_burning = resolve_is_burning_method(jni->env, jni->mappings->cls_entity);
+        s_mid_entity_is_burning = resolve_is_burning_method(jni->env, jni->mappings);
         s_is_burning_resolved = true;
     }
     if (s_mid_entity_is_burning == nullptr) return false;
@@ -96,6 +98,7 @@ int32_t s_water_bucket_slot = -1;
 int32_t s_water_retrieve_ticks = 0;
 int32_t s_water_cooldown_ticks = 0;
 int32_t s_water_step_delay = 0;
+int32_t s_water_aim_ticks = 0;
 
 // Rotation spoof state for water placement
 bool s_water_spoof_active = false;
@@ -183,10 +186,7 @@ bool is_target_valid(events::GameContext* ctx, jobject target) noexcept {
 
     if (s_mod.require_not_burning.value && entity_is_burning(jni, target)) return false;
 
-    if (s_mod.anti_self.value) {
-        const double self_dist_sq = math::vec3_dist_sq(player_pos, target_pos);
-        if (self_dist_sq < 1.0) return false;
-    }
+    if (s_mod.anti_self.value && dist_sq < 1.0) return false;
 
     return true;
 }
@@ -223,8 +223,29 @@ void reset_water_state() noexcept {
     s_water_bucket_slot = -1;
     s_water_retrieve_ticks = 0;
     s_water_step_delay = 0;
+    s_water_aim_ticks = 0;
     s_water_spoof_active = false;
     s_water_armed = false;
+}
+
+void restore_saved_slot(events::GameContext* ctx, int32_t slot) noexcept {
+    if (slot == -1 || ctx->local_player == nullptr) return;
+    jobject inv = mc::player_get_inventory(ctx->jni, ctx->local_player);
+    mc::inv_player_set_current_item(ctx->jni, inv, slot);
+}
+
+void abort_sequences(events::GameContext* ctx) noexcept {
+    if (s_lava_state != LavaState::Idle) {
+        restore_ghost_hand(ctx);
+        restore_saved_slot(ctx, s_lava_saved_slot);
+        mc::release_hotbar_lock(&s_mod.base);
+        reset_lava_state();
+    }
+    if (s_water_state != WaterState::Idle) {
+        restore_saved_slot(ctx, s_water_saved_slot);
+        mc::release_hotbar_lock(&s_mod.base);
+        reset_water_state();
+    }
 }
 
 void press_use_item(events::JniContext* jni, jobject minecraft) noexcept {
@@ -258,9 +279,9 @@ void on_post_attack_or_use_entity(void* raw_event) noexcept {
     }
 
     const math::Vec3d target_pos = mc::entity_get_position(jni, target);
-    const int32_t bx = static_cast<int32_t>(target_pos.x) - (target_pos.x < 0.0 ? 1 : 0);
-    const int32_t by = static_cast<int32_t>(target_pos.y) - 1;
-    const int32_t bz = static_cast<int32_t>(target_pos.z) - (target_pos.z < 0.0 ? 1 : 0);
+    const int32_t bx = static_cast<int32_t>(std::floor(target_pos.x));
+    const int32_t by = static_cast<int32_t>(std::floor(target_pos.y)) - 1;
+    const int32_t bz = static_cast<int32_t>(std::floor(target_pos.z));
     jobject block_below = mc::world_get_block(jni, ctx->world, bx, by, bz);
     if (block_below == nullptr) return;
     const int32_t block_id = mc::block_get_id(jni, block_below);
@@ -316,14 +337,17 @@ void tick_lava(events::GameContext* ctx) noexcept {
                 return;
             }
             const int32_t empty_slot = find_item_slot(jni, ctx->local_player, kItemBucket);
-            if (empty_slot != -1) {
-                jobject inv = mc::player_get_inventory(jni, ctx->local_player);
-                const int32_t cur = mc::inv_player_get_current_item(jni, inv);
-                if (cur != empty_slot) {
-                    mc::inv_player_set_current_item(jni, inv, empty_slot);
-                    s_lava_bucket_slot = empty_slot;
-                    s_lava_step_delay = 1;
-                }
+            if (empty_slot == -1) {
+                // Placement failed: pressing use again would place a second lava block.
+                s_lava_state = LavaState::SwitchBack;
+                break;
+            }
+            jobject inv = mc::player_get_inventory(jni, ctx->local_player);
+            const int32_t cur = mc::inv_player_get_current_item(jni, inv);
+            if (cur != empty_slot) {
+                mc::inv_player_set_current_item(jni, inv, empty_slot);
+                s_lava_bucket_slot = empty_slot;
+                s_lava_step_delay = 1;
             }
             s_lava_state = LavaState::RetrieveLava;
             break;
@@ -432,6 +456,19 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
         return;
     }
 
+    if (s_water_state == WaterState::AimPlace || s_water_state == WaterState::AimRetrieve) {
+        if (++s_water_aim_ticks > kWaterAimTimeoutTicks) {
+            if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] %s timed out, abort", water_state_name(s_water_state));
+            s_water_state = WaterState::SwitchBack;
+            return;
+        }
+    }
+    if (s_water_state == WaterState::AimPlace && !entity_is_burning(jni, ctx->local_player)) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "7[Water/aim] fire went out, abort");
+        s_water_state = WaterState::SwitchBack;
+        return;
+    }
+
     switch (s_water_state) {
         case WaterState::SwitchToBucket: {
             jobject inv = mc::player_get_inventory(jni, ctx->local_player);
@@ -491,7 +528,13 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
                 return;
             }
             const int32_t empty_slot = find_item_slot(jni, ctx->local_player, kItemBucket);
-            if (empty_slot != -1) {
+            if (empty_slot == -1) {
+                // Placement failed: clicking again would just place more water.
+                s_water_state = WaterState::SwitchBack;
+                if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water/aim] no empty bucket, skip retrieve");
+                break;
+            }
+            {
                 jobject inv = mc::player_get_inventory(jni, ctx->local_player);
                 const int32_t cur = mc::inv_player_get_current_item(jni, inv);
                 if (cur != empty_slot) {
@@ -599,6 +642,7 @@ void tick_water_click(events::GameContext* ctx) noexcept {
         mc::key_binding_increment_press_time(jni, use_key);
 
         s_water_retrieve_ticks = static_cast<int32_t>(s_mod.retrieve_delay.value);
+        s_water_aim_ticks = 0;
         s_water_state = WaterState::WaitRetrieve;
     } else if (s_water_state == WaterState::AimRetrieve) {
         if (dbg) {
@@ -655,15 +699,7 @@ void on_game_tick(void* raw_event) noexcept {
     if (s_water_cooldown_ticks > 0) --s_water_cooldown_ticks;
 
     if (!ctx->in_game_focus) {
-        if (s_lava_state != LavaState::Idle) {
-            restore_ghost_hand(ctx);
-            mc::release_hotbar_lock(&s_mod.base);
-            reset_lava_state();
-        }
-        if (s_water_state != WaterState::Idle) {
-            mc::release_hotbar_lock(&s_mod.base);
-            reset_water_state();
-        }
+        abort_sequences(ctx);
         return;
     }
 
@@ -701,15 +737,7 @@ void on_game_tick(void* raw_event) noexcept {
 void on_module_state_changed(void* raw_event) noexcept {
     auto* ev = static_cast<events::ModuleStateChangedEvent*>(raw_event);
     if (ev->module == &s_mod.base && !ev->enabled) {
-        if (s_lava_state != LavaState::Idle) {
-            restore_ghost_hand(ev->ctx);
-            mc::release_hotbar_lock(&s_mod.base);
-            reset_lava_state();
-        }
-        if (s_water_state != WaterState::Idle) {
-            mc::release_hotbar_lock(&s_mod.base);
-            reset_water_state();
-        }
+        abort_sequences(ev->ctx);
         s_lava_cooldown_ticks = 0;
         s_water_cooldown_ticks = 0;
     }
