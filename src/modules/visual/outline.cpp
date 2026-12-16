@@ -46,7 +46,8 @@ constexpr int kMaxBlurRadius = 32;
 
 GLuint s_mask_fbo = 0;
 GLuint s_mask_tex = 0;
-GLuint s_mask_depth = 0;
+GLuint s_depth_fbo = 0;
+GLuint s_depth_tex = 0;
 GLenum s_mask_depth_format = 0;
 GLuint s_blur_fbo = 0;
 GLuint s_blur_tex = 0;
@@ -61,7 +62,6 @@ bool s_gl_ready = false;
 bool s_gl_failed = false;
 bool s_depth_copy_failed = false;
 bool s_mask_has_content = false;
-bool s_mask_depth_copied = false;
 bool s_in_mask_pass = false;
 
 constexpr const char* kSilhouetteVs = R"(#version 120
@@ -72,9 +72,20 @@ void main() {
 
 constexpr const char* kSilhouetteFs = R"(#version 120
 uniform sampler2D u_tex;
+uniform sampler2D u_depth;
+uniform vec2 u_screen;
+uniform float u_occluded_only;
 void main() {
     if (texture2D(u_tex, gl_TexCoord[0].st).a < 0.1) {
         discard;
+    }
+    // Occlusion is tested here rather than with glDepthFunc: layer renderers
+    // (enchant glint, etc.) reset the depth func through GlStateManager.
+    if (u_occluded_only > 0.5) {
+        float scene = texture2D(u_depth, gl_FragCoord.xy / u_screen).r;
+        if (gl_FragCoord.z <= scene + 0.00001) {
+            discard;
+        }
     }
     gl_FragColor = vec4(1.0);
 })";
@@ -224,6 +235,7 @@ bool ensure_programs() noexcept {
 
     glUseProgram(s_silhouette_prog);
     glUniform1i(glGetUniformLocation(s_silhouette_prog, "u_tex"), 0);
+    glUniform1i(glGetUniformLocation(s_silhouette_prog, "u_depth"), 2);
     glUseProgram(s_blur_prog);
     glUniform1i(glGetUniformLocation(s_blur_prog, "u_mask"), 0);
     glUseProgram(s_composite_prog);
@@ -252,8 +264,10 @@ void destroy_targets() noexcept {
     if (s_blur_fbo != 0) glDeleteFramebuffers(1, &s_blur_fbo);
     if (s_mask_tex != 0) glDeleteTextures(1, &s_mask_tex);
     if (s_blur_tex != 0) glDeleteTextures(1, &s_blur_tex);
-    if (s_mask_depth != 0) glDeleteRenderbuffers(1, &s_mask_depth);
-    s_mask_fbo = s_blur_fbo = s_mask_tex = s_blur_tex = s_mask_depth = 0;
+    if (s_depth_fbo != 0) glDeleteFramebuffers(1, &s_depth_fbo);
+    if (s_depth_tex != 0) glDeleteTextures(1, &s_depth_tex);
+    s_mask_fbo = s_blur_fbo = s_mask_tex = s_blur_tex = 0;
+    s_depth_fbo = s_depth_tex = 0;
     s_target_w = s_target_h = 0;
     s_mask_depth_format = 0;
 }
@@ -299,20 +313,38 @@ bool ensure_targets(GLsizei w, GLsizei h, GLint game_fbo) noexcept {
     s_mask_tex = create_color_texture(w, h);
     s_blur_tex = create_color_texture(w, h);
 
-    GLint prev_rb = 0;
-    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
-    glGenRenderbuffers(1, &s_mask_depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, s_mask_depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, depth_format, w, h);
-    glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prev_rb));
+    // Depth texture with the game's depth format, filled by a blit so the
+    // silhouette shader can compare against the scene depth.
+    const bool packed = depth_format == GL_DEPTH24_STENCIL8 || depth_format == GL_DEPTH32F_STENCIL8;
+    const bool is_float = depth_format == GL_DEPTH_COMPONENT32F || depth_format == GL_DEPTH32F_STENCIL8;
+    GLenum depth_type = GL_UNSIGNED_INT;
+    if (depth_format == GL_DEPTH24_STENCIL8) depth_type = GL_UNSIGNED_INT_24_8;
+    else if (depth_format == GL_DEPTH32F_STENCIL8) depth_type = GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
+    else if (is_float) depth_type = GL_FLOAT;
+    glGenTextures(1, &s_depth_tex);
+    glBindTexture(GL_TEXTURE_2D, s_depth_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, GL_LUMINANCE);
+    glTexImage2D(
+        GL_TEXTURE_2D, 0, static_cast<GLint>(depth_format), w, h, 0,
+        packed ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT, depth_type, nullptr);
+
+    glGenFramebuffers(1, &s_depth_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_depth_fbo);
+    glFramebufferTexture2D(
+        GL_FRAMEBUFFER, packed ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+        GL_TEXTURE_2D, s_depth_tex, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    s_depth_copy_failed = glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE;
 
     glGenFramebuffers(1, &s_mask_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, s_mask_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_mask_tex, 0);
-    const bool packed = depth_format == GL_DEPTH24_STENCIL8 || depth_format == GL_DEPTH32F_STENCIL8;
-    glFramebufferRenderbuffer(
-        GL_FRAMEBUFFER, packed ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
-        GL_RENDERBUFFER, s_mask_depth);
     bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 
     glGenFramebuffers(1, &s_blur_fbo);
@@ -330,7 +362,6 @@ bool ensure_targets(GLsizei w, GLsizei h, GLint game_fbo) noexcept {
     s_target_h = h;
     s_mask_depth_format = depth_format;
     s_mask_has_content = false;
-    s_depth_copy_failed = false;
     return true;
 }
 
@@ -355,7 +386,6 @@ void composite_glow() noexcept {
         return;
     }
     s_mask_has_content = false;
-    s_mask_depth_copied = false;
     if (!s_gl_ready || s_mask_fbo == 0) {
         return;
     }
@@ -561,42 +591,45 @@ void outline_render_living_model(
         s_mask_has_content = true;
     }
 
-    // "Occluded only" needs the world depth: copy it once per frame.
+    // "Occluded only": snapshot the scene depth (taken before this player is
+    // drawn, so it never occludes itself) and test against it in the shader.
     bool use_depth = false;
     if (s_occluded_only.value && !s_depth_copy_failed) {
-        if (!s_mask_depth_copied) {
-            drain_gl_errors();
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_mask_fbo);
-            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-            if (glGetError() != GL_NO_ERROR) {
-                s_depth_copy_failed = true;
-            } else {
-                s_mask_depth_copied = true;
-            }
+        drain_gl_errors();
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_depth_fbo);
+        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        if (glGetError() != GL_NO_ERROR) {
+            s_depth_copy_failed = true;
+        } else {
+            use_depth = true;
         }
-        use_depth = s_mask_depth_copied;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, s_mask_fbo);
 
     GLint prev_prog = 0;
-    GLint prev_depth_func = GL_LEQUAL;
+    GLint prev_active_tex = 0;
+    GLint prev_tex2 = 0;
     GLboolean prev_depth_mask = GL_TRUE;
     glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
-    glGetIntegerv(GL_DEPTH_FUNC, &prev_depth_func);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
     glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_depth_mask);
     const GLboolean prev_depth_test = glIsEnabled(GL_DEPTH_TEST);
 
+    glActiveTexture(GL_TEXTURE2);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2);
+    glBindTexture(GL_TEXTURE_2D, use_depth ? s_depth_tex : 0);
+    glActiveTexture(static_cast<GLenum>(prev_active_tex));
+
     // Raw GL calls bypass GlStateManager tracking so the entity renderer's
     // internal GlStateManager calls become no-ops and our state sticks.
-    if (use_depth) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_GREATER);
-    } else {
-        glDisable(GL_DEPTH_TEST);
-    }
+    glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glUseProgram(s_silhouette_prog);
+    glUniform2f(
+        glGetUniformLocation(s_silhouette_prog, "u_screen"),
+        static_cast<float>(w), static_cast<float>(h));
+    glUniform1f(glGetUniformLocation(s_silhouette_prog, "u_occluded_only"), use_depth ? 1.0f : 0.0f);
 
     s_in_mask_pass = true;
     minecraft::renderer_living_do_render_super(
@@ -604,8 +637,10 @@ void outline_render_living_model(
     s_in_mask_pass = false;
 
     glUseProgram(static_cast<GLuint>(prev_prog));
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex2));
+    glActiveTexture(static_cast<GLenum>(prev_active_tex));
     glDepthMask(prev_depth_mask);
-    glDepthFunc(static_cast<GLenum>(prev_depth_func));
     if (prev_depth_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));

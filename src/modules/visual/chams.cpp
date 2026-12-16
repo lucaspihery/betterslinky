@@ -53,19 +53,21 @@ void chams_render_living_model(
     if (get_chams_module()->enabled &&
         !minecraft::player_has_tag_flags(jni, entity, exclude_mask))
     {
+        // Outline first: its "Occluded only" mode snapshots the scene depth,
+        // which must not yet contain this player.
+        outline_render_living_model(
+            jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(1.0f, -3000000.0f);
         minecraft::renderer_living_do_render_super(
             jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
         glDisable(GL_POLYGON_OFFSET_FILL);
-        outline_render_living_model(
-            jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
         return;
     }
 
-    minecraft::renderer_living_do_render_super(
-        jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
     outline_render_living_model(
+        jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
+    minecraft::renderer_living_do_render_super(
         jni, renderer, entity, x, y, z, entity_yaw, partial_ticks);
 }
 
