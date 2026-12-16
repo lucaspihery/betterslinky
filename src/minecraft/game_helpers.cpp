@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "util/keycodes.hpp"
+
 namespace slinky::minecraft {
 
 // ============================================================================
@@ -338,9 +340,19 @@ bool is_attack_key_down(const events::GameContext* ctx) noexcept {
     jobject settings = mc_get_game_settings(ctx->jni, ctx->minecraft);
     jobject key_attack = settings_get_key_attack(ctx->jni, settings);
     const int32_t key_code = key_binding_get_key_code(ctx->jni, key_attack);
-    // LWJGL button 0 = -100 -> key_states[1] (VK_LBUTTON), button 1 = -99 -> key_states[2] (VK_RBUTTON)
-    const size_t vk_index = (key_code == -99) ? 2u : 1u;
-    return ctx->key_states[vk_index] != 0;
+    ctx->jni->env->DeleteLocalRef(key_attack);
+    ctx->jni->env->DeleteLocalRef(settings);
+
+    // Mouse buttons are stored as LWJGL button - 100 (button 0 = -100 ... button 4 = -96) and map to
+    // input::KEY_MOUSE1..KEY_MOUSE5 in the key state table.
+    if (key_code >= -100 && key_code <= -96) {
+        return ctx->key_states[input::KEY_MOUSE1 + (key_code + 100)] != 0;
+    }
+    // Keyboard bindings use LWJGL key codes, which the key state table does not index: ask LWJGL.
+    if (key_code > 0) {
+        return lwjgl_keyboard_is_key_down(ctx->jni, key_code);
+    }
+    return false;
 }
 
 // sub_18004A580

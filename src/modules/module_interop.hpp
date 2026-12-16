@@ -97,8 +97,20 @@ bool piercing_should_ignore_blocks(events::GameContext* ctx) noexcept;
 // Ghost Hand Interop (src/modules/world/ghost_hand.cpp, 0x682D0)
 // ============================================================================
 
-// Returns true if Ghost Hand should ignore `entity` so block interaction passes through (sub_1800682D0)
+// Starts a custom raycast: consumes the per-frame conditions cached by Ghost Hand's
+// kEventReachRaycastQuery handler. Must be called once per compute_reach_raycast, before any
+// ghost_hand_should_ignore_entity call. Returns false if no entity can be ignored this raycast.
+bool ghost_hand_begin_raycast(events::GameContext* ctx) noexcept;
+
+// Returns true if Ghost Hand should ignore `entity` so block interaction passes through (sub_1800682D0).
+// Cheap (at most 2 JNI calls): relies on the state set by ghost_hand_begin_raycast.
 bool ghost_hand_should_ignore_entity(events::GameContext* ctx, jobject entity) noexcept;
+
+// Forces Ghost Hand to ignore every entity, independently of its enabled state and settings.
+// Used by Bucket Placement instead of toggling the module (no HUD flicker, no queued toggle).
+// The caller must also request override_raycast from its own kEventReachRaycastQuery handler.
+void ghost_hand_set_forced(bool forced) noexcept;
+bool ghost_hand_is_forced() noexcept;
 
 // ============================================================================
 // Safe Walk Interop (src/modules/movement/safe_walk.cpp, 0x631E0)

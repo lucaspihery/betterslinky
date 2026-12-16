@@ -10,7 +10,6 @@
 #include "minecraft/game_helpers.hpp"
 #include "minecraft/mc_wrappers.hpp"
 #include "modules/module_interop.hpp"
-#include "modules/world/ghost_hand.hpp"
 #include "util/math.hpp"
 
 namespace slinky::modules {
@@ -27,8 +26,6 @@ constexpr float kSettleAngle = 1.5f;
 constexpr int32_t kAimTimeoutTicks = 20;
 constexpr double kBucketReach = 4.5;
 constexpr int32_t kGroundScanDepth = 3;
-
-bool s_ghost_hand_was_enabled = false;
 
 // Lazily resolved Entity.isBurning() method
 jmethodID s_mid_entity_is_burning = nullptr;
@@ -117,6 +114,7 @@ void on_game_tick(void* event) noexcept;
 void on_post_living_update(void* event) noexcept;
 void on_rotation_spoof_query(void* event) noexcept;
 void on_module_state_changed(void* event) noexcept;
+void on_reach_raycast_query(void* event) noexcept;
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept;
 void visit_config(config::ConfigArchive* archive) noexcept;
 int format_hud_tag(char* out_buf) noexcept;
@@ -154,6 +152,7 @@ struct BucketPlacementModule {
         base.events[events::kEventPostLivingUpdate] = {&on_post_living_update, -800, 0};
         base.events[events::kEventRotationSpoofQuery] = {&on_rotation_spoof_query, -800, 0};
         base.events[events::kEventModuleStateChanged] = {&on_module_state_changed, 0, 0};
+        base.events[events::kEventReachRaycastQuery] = {&on_reach_raycast_query, 0, 0};
         base.render_settings = &render_settings;
         base.visit_config = &visit_config;
         base.format_hud_tag = &format_hud_tag;
@@ -200,22 +199,18 @@ bool is_target_valid(events::GameContext* ctx, jobject target) noexcept {
     return true;
 }
 
+// Lets the lava sequence aim through the target via Ghost Hand's forced mode instead of toggling the
+// Ghost Hand module: independent of the user's Ghost Hand settings, no HUD/notification flicker, and
+// no queued toggle that could leave Ghost Hand enabled if the sequence aborts before the queue flush.
 void enable_ghost_hand(events::GameContext* ctx) noexcept {
+    (void)ctx;
     if (!s_mod.use_ghost_hand.value) return;
-    events::Module* gh = get_ghost_hand_module();
-    s_ghost_hand_was_enabled = gh->enabled;
-    if (!gh->enabled) {
-        ctx->module_manager->request_set_enabled(gh, true);
-    }
+    ghost_hand_set_forced(true);
 }
 
 void restore_ghost_hand(events::GameContext* ctx) noexcept {
-    if (!s_mod.use_ghost_hand.value) return;
-    events::Module* gh = get_ghost_hand_module();
-    if (!s_ghost_hand_was_enabled && gh->enabled) {
-        ctx->module_manager->request_set_enabled(gh, false);
-    }
-    s_ghost_hand_was_enabled = false;
+    (void)ctx;
+    ghost_hand_set_forced(false);
 }
 
 void reset_lava_state() noexcept {
@@ -943,6 +938,18 @@ void on_module_state_changed(void* raw_event) noexcept {
         s_lava_cooldown_ticks = 0;
         s_water_cooldown_ticks = 0;
     }
+}
+
+// Requests the custom raycast while Ghost Hand is forced by the lava sequence (Ghost Hand's own
+// handler does not run when the module is disabled).
+void on_reach_raycast_query(void* raw_event) noexcept {
+    if (!ghost_hand_is_forced()) return;
+    if (s_lava_state == LavaState::Idle) {
+        // Safety net: never leave Ghost Hand forced once no lava sequence is running.
+        ghost_hand_set_forced(false);
+        return;
+    }
+    static_cast<events::ReachRaycastQueryEvent*>(raw_event)->override_raycast = true;
 }
 
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
