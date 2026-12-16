@@ -20,6 +20,8 @@ namespace {
 constexpr int32_t kItemLavaBucket = 327;
 constexpr int32_t kItemWaterBucket = 326;
 constexpr int32_t kItemBucket = 325;
+constexpr int32_t kBlockFlowingWater = 8;
+constexpr int32_t kBlockStillWater = 9;
 constexpr uint32_t kAimPriority = 800;
 constexpr float kSettleAngle = 1.5f;
 constexpr int32_t kAimTimeoutTicks = 20;
@@ -305,6 +307,22 @@ bool find_ground_below(events::GameContext* ctx, jobject entity, mc::Vec3i* out,
     return false;
 }
 
+int32_t block_id_at(events::GameContext* ctx, int32_t x, int32_t y, int32_t z) noexcept {
+    jobject block = mc::world_get_block(ctx->jni, ctx->world, x, y, z);
+    return block == nullptr ? -1 : mc::block_get_id(ctx->jni, block);
+}
+
+// Lava needs an air block, with no water on the sides or above (it would turn into obsidian/cobblestone).
+bool lava_spot_clear(events::GameContext* ctx, const mc::Vec3i& pos) noexcept {
+    if (block_id_at(ctx, pos.x, pos.y, pos.z) != 0) return false;
+    static constexpr int32_t kNeighbours[5][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}};
+    for (const auto& d : kNeighbours) {
+        const int32_t id = block_id_at(ctx, pos.x + d[0], pos.y + d[1], pos.z + d[2]);
+        if (id == kBlockFlowingWater || id == kBlockStillWater) return false;
+    }
+    return true;
+}
+
 math::Vec3d eye_position(events::JniContext* jni, jobject living) noexcept {
     return mc::vec3_to_vec3d(jni, mc::living_get_position_eyes(jni, living));
 }
@@ -362,6 +380,7 @@ void try_start_lava(events::GameContext* ctx, bool from_attack) noexcept {
     if (!find_ground_below(ctx, target, &below, &height)) return;
     if (s_mod.require_target_grounded.value && height > static_cast<double>(s_mod.ground_tolerance.value)) return;
     if (!block_top_in_reach(ctx, below)) return;
+    if (!lava_spot_clear(ctx, {below.x, below.y + 1, below.z})) return;
 
     const int32_t lava_slot = find_item_slot(jni, ctx->local_player, kItemLavaBucket);
     if (lava_slot == -1) return;
@@ -420,9 +439,15 @@ void tick_lava_aim(events::GameContext* ctx) noexcept {
             mc::Vec3i below{};
             if (tracker != nullptr && tracker->target_entity != nullptr &&
                 !mc::entity_is_dead(jni, tracker->target_entity) &&
-                find_ground_below(ctx, tracker->target_entity, &below, nullptr)) {
+                find_ground_below(ctx, tracker->target_entity, &below, nullptr) &&
+                lava_spot_clear(ctx, {below.x, below.y + 1, below.z})) {
                 s_lava_target_block = below;
                 s_lava_place_block = {below.x, below.y + 1, below.z};
+            }
+            if (!lava_spot_clear(ctx, s_lava_place_block)) {
+                // Water appeared while aiming: give up rather than waste the lava.
+                s_lava_state = LavaState::SwitchBack;
+                return;
             }
 
             const math::Vec3d top_face = math::make_vec3(
