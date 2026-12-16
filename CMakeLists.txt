@@ -210,6 +210,7 @@ set(SLINKY_MODULE_SOURCES
     src/modules/utility/chest_stealer.cpp
     src/modules/utility/debug.cpp
     src/modules/utility/fake_lag.cpp
+    src/modules/utility/fast_drop.cpp
     src/modules/utility/friends.cpp
     src/modules/utility/inv_manager.cpp
     src/modules/utility/item_use_fix.cpp
