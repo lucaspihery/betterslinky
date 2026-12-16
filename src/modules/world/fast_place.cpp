@@ -1,10 +1,5 @@
 #include "modules/world/fast_place.hpp"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 #include <cstdint>
 #include <cstdio>
 
@@ -50,7 +45,9 @@ struct FastPlaceState {
     // Settings (@ 0x1803074E0 .. 0x1803075B7)
     // input::KEY_* code that triggers fast placing; KEY_NONE = the game's use key (right click).
     uint32_t activation_key = input::KEY_NONE;
-    config::FloatSetting max_cps{{}, "Maximum CPS", "%0.1f CPS", 0.1f, 0.0f, 10.0f, 50.0f, 20.0f, 20.0f};
+    // Capped at 20: objectMouseOver is only refreshed once per tick, so a second click in the same tick
+    // targets the spot the first one just filled. It places nothing and still sends a C08 packet.
+    config::FloatSetting max_cps{{}, "Maximum CPS", "%0.1f CPS", 0.1f, 0.0f, 10.0f, 20.0f, 20.0f, 20.0f};
     config::FloatSetting activate_delay{{}, "Activate delay", "%0.0f ms", 1.0f, 50.0f, 0.0f, 10.0f, 0.0f, 0.0f};
     config::DynamicListSetting ignored_blocks{
         "Ignored blocks",
@@ -89,19 +86,13 @@ struct FastPlaceState {
 
 FastPlaceState g_fast_place{};
 
-// Physical state of an input::KEY_* code (several virtual keys can map to the same code).
-bool is_key_code_down(int key_code) noexcept {
-    for (uint32_t vk = 1; vk < 256; ++vk) {
-        // The generic modifiers need a scancode to resolve; their left/right variants cover them.
-        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) {
-            continue;
-        }
-        if (input::win32_vk_to_key_code(vk, 0) == key_code &&
-            (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0) {
-            return true;
-        }
+// Physical state of an input::KEY_* code, from the client's own key table (no Win32 polling).
+// Bit 0 is the down state; bit 1 is set when a synthetic release hides a key that is still held.
+bool is_key_code_down(const events::GameContext* ctx, uint32_t key_code) noexcept {
+    if (ctx->key_states == nullptr || key_code == input::KEY_NONE || key_code >= input::KEY_COUNT) {
+        return false;
     }
-    return false;
+    return (ctx->key_states[key_code] & 3u) != 0u;
 }
 
 void set_activation_key(void* target, uint32_t key_code) {
@@ -153,86 +144,101 @@ void visit_activation_key(config::ConfigArchive* archive) noexcept {
     }
 }
 
-// High-frequency humanized block placement on game tick (sub_180051260)
-void on_game_tick(void* event) noexcept {
-    if (g_fast_place.place_cooldown_ticks > 0.0f) {
-        g_fast_place.place_cooldown_ticks -= 1.0f;
-        if (g_fast_place.place_cooldown_ticks > 0.0f) {
-            return;
+// Item id of the ladder, whose collision box never blocks placement.
+constexpr int32_t kLadderItemId = 65;
+
+// Whether a block placed on the hovered face would land outside the player's hitbox.
+bool placement_spot_is_free(events::GameContext* ctx, jobject mop, int32_t item_id) noexcept {
+    if (item_id == kLadderItemId) {
+        return true;
+    }
+    events::JniContext* jni = ctx->jni;
+    const math::Vec3d offset_pos = mc::mop_get_offset_block_pos_vec3d(jni, mop);
+    const math::Vec3d offset_max = math::vec3_add(offset_pos, math::make_vec3(1.0, 1.0, 1.0));
+    const math::AABB block_box = math::make_aabb(offset_pos, offset_max);
+    const math::AABB player_box = mc::aabb_to_aabb(jni, mc::entity_get_bounding_box(jni, ctx->local_player));
+    return !math::aabb_intersects(block_box, player_box);
+}
+
+// Body of on_game_tick, run inside its own JNI local frame.
+void fast_place_tick(events::GameContext* ctx) noexcept {
+    FastPlaceState& s = g_fast_place;
+    events::JniContext* jni = ctx->jni;
+    const bool custom_key = s.activation_key != input::KEY_NONE;
+
+    jobject settings = mc::mc_get_game_settings(jni, ctx->minecraft);
+    jobject use_key = mc::settings_get_key_use_item(jni, settings);
+    const bool use_down = custom_key ? is_key_code_down(ctx, s.activation_key)
+                                     : mc::key_binding_is_physically_down(jni, use_key);
+    const bool was_down = s.was_use_key_down;
+    s.was_use_key_down = use_down;
+
+    if (!use_down) {
+        s.activate_delay_ticks = static_cast<int32_t>(s.activate_delay.value);
+        if (s.place_cooldown_ticks < 0.0f) {
+            s.place_cooldown_ticks = 0.0f; // Drop the leftover fraction so every press starts clean.
         }
+        return;
+    }
+    if (s.activate_delay_ticks > 0) {
+        --s.activate_delay_ticks;
+        return;
+    }
+    if (s.place_cooldown_ticks > 0.0f || mc::key_binding_get_press_time(jni, use_key) > 0) {
+        return;
+    }
+
+    // At most one click per tick (max_cps <= 20, so the interval is at least one tick).
+    const float interval = 20.0f / s.max_cps.value;
+    s.place_cooldown_ticks += interval > 1.0f ? interval : 1.0f;
+
+    // With the game's use key, the game itself handles the click of a fresh press.
+    // A custom activation key is invisible to the game, so that first click is ours.
+    if (!was_down && !custom_key) {
+        return;
+    }
+
+    jobject held_item = mc::player_get_held_item(jni, ctx->local_player);
+    if (!mc::is_block_item(jni, held_item)) {
+        return;
+    }
+    const int32_t item_id = mc::item_get_id(jni, held_item);
+    if (mc::item_filter_list_contains_id(&s.ignored_blocks_list, item_id)) {
+        return;
+    }
+
+    jobject mop = mc::mc_get_object_mouse_over(jni, ctx->minecraft);
+    bool should_click = mop != nullptr && mc::mop_get_type_ordinal(jni, mop) == 1 &&
+                        placement_spot_is_free(ctx, mop, item_id);
+    if (!should_click) {
+        // A few clicks go through even without a valid spot, as a real player's would.
+        should_click = s.extra_click_gate.sample_chance_timed({0.02f, 0.08f}, 20.0);
+    }
+    if (should_click) {
+        mc::key_binding_increment_press_time(jni, use_key);
+    }
+}
+
+// Humanized fast block placement on game tick (sub_180051260)
+void on_game_tick(void* event) noexcept {
+    FastPlaceState& s = g_fast_place;
+    if (s.place_cooldown_ticks > 0.0f) {
+        s.place_cooldown_ticks -= 1.0f;
     }
 
     events::GameContext* ctx = static_cast<events::ContextEvent*>(event)->ctx;
     if (!ctx->in_game_focus || bridge_assist_is_fast_placing()) {
+        s.was_use_key_down = false; // A press held through a GUI counts as fresh afterwards.
         return;
     }
 
-    events::JniContext* jni = ctx->jni;
-    jobject settings = mc::mc_get_game_settings(jni, ctx->minecraft);
-    jobject use_key = mc::settings_get_key_use_item(jni, settings);
-    const bool use_down = g_fast_place.activation_key != input::KEY_NONE
-        ? is_key_code_down(static_cast<int>(g_fast_place.activation_key))
-        : mc::key_binding_is_physically_down(jni, use_key);
-    const bool was_down = g_fast_place.was_use_key_down;
-    g_fast_place.was_use_key_down = use_down;
-
-    if (!use_down) {
-        g_fast_place.activate_delay_ticks = static_cast<int32_t>(g_fast_place.activate_delay.value);
+    JNIEnv* env = ctx->jni->env;
+    if (env->PushLocalFrame(16) != 0) {
+        env->ExceptionClear();
         return;
     }
-    if (g_fast_place.activate_delay_ticks > 0) {
-        --g_fast_place.activate_delay_ticks;
-        return;
-    }
-
-    if (mc::key_binding_get_press_time(jni, use_key) > 0 || g_fast_place.place_cooldown_ticks > 0.0f) {
-        return;
-    }
-
-    bool skip_initial_subtick = !was_down;
-    do {
-        g_fast_place.place_cooldown_ticks = static_cast<float>(
-            static_cast<double>(g_fast_place.place_cooldown_ticks) +
-            20.0 / static_cast<double>(g_fast_place.max_cps.value));
-
-        if (!skip_initial_subtick && ctx->in_game_focus) {
-            jobject held_item = mc::player_get_held_item(jni, ctx->local_player);
-            if (mc::is_block_item(jni, held_item)) {
-                bool should_click = false;
-
-                jobject mop = mc::mc_get_object_mouse_over(jni, ctx->minecraft);
-                if (mop != nullptr && mc::mop_get_type_ordinal(jni, mop) == 1) {
-                    jobject cur_item = mc::player_get_held_item(jni, ctx->local_player);
-                    if (cur_item != nullptr && mc::item_get_id(jni, cur_item) == 65) {
-                        // Ladder (ID 65) has non-blocking collision box
-                        should_click = true;
-                    } else {
-                        const math::Vec3d offset_pos = mc::mop_get_offset_block_pos_vec3d(jni, mop);
-                        const math::Vec3d offset_max = math::vec3_add(offset_pos, math::make_vec3(1.0, 1.0, 1.0));
-                        const math::AABB block_box = math::make_aabb(offset_pos, offset_max);
-                        const math::AABB player_box =
-                            mc::aabb_to_aabb(jni, mc::entity_get_bounding_box(jni, ctx->local_player));
-                        if (!math::aabb_intersects(block_box, player_box)) {
-                            should_click = true;
-                        }
-                    }
-                }
-
-                if (!should_click) {
-                    should_click = g_fast_place.extra_click_gate.sample_chance_timed({0.02f, 0.08f}, 20.0);
-                }
-
-                if (should_click) {
-                    const int32_t item_id = mc::item_get_id(jni, held_item);
-                    if (!mc::item_filter_list_contains_id(&g_fast_place.ignored_blocks_list, item_id)) {
-                        mc::key_binding_increment_press_time(jni, use_key);
-                    }
-                }
-            }
-        }
-
-        skip_initial_subtick = false;
-    } while (g_fast_place.place_cooldown_ticks <= 0.0f);
+    fast_place_tick(ctx);
+    env->PopLocalFrame(nullptr);
 }
 
 // Renders Fast Place settings in ClickGUI (sub_1800515C0)
