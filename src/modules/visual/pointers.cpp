@@ -9,6 +9,7 @@
 #include "gui/widgets.hpp"
 #include "minecraft/game_helpers.hpp"
 #include "minecraft/mc_wrappers.hpp"
+#include "modules/module_interop.hpp"
 #include "util/math.hpp"
 
 namespace slinky::modules {
@@ -18,7 +19,7 @@ namespace {
 constexpr size_t kMaxCachedPointers = 100;
 
 constexpr const char* kStyleOptions[2] = {"2D", "3D"};
-constexpr const char* kColorModeOptions[3] = {"Distance", "Name tag", "Manual"};
+constexpr const char* kColorModeOptions[4] = {"Distance", "Name tag", "Manual", "GUI accent"};
 
 // 56-byte cached pointer entry (@ 0x18031DA90)
 struct CachedPointer {
@@ -44,7 +45,7 @@ config::ModeSetting s_style{
     {}, "Style", 2, 0, kStyleOptions, 0, 0, false
 };
 config::ModeSetting s_color_mode{
-    {}, "Colors", 3, 0, kColorModeOptions, 0, 0, false
+    {}, "Colors", 4, 0, kColorModeOptions, 0, 0, false
 };
 config::RangeSetting s_near_far_range{
     {}, "Transition between", "%0.0f blocks", "%0.0f - %0.0f blocks",
@@ -219,6 +220,12 @@ void on_post_living_update(void* raw_event) noexcept {
             } else {
                 dst.color = s_color_enemies.value;
             }
+        } else if (s_color_mode.value == 3) {
+            if ((tags & (minecraft::kPlayerTagFriend | minecraft::kPlayerTagTeammate)) != 0) {
+                dst.color = s_color_friendlies.value;
+            } else {
+                dst.color = gui_get_accent_color();
+            }
         }
 
         if (s_pointer_count == kMaxCachedPointers) {
@@ -241,6 +248,10 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     if (s_color_mode.value == 0) {
         s_color_near.render(gui, renderer);
         s_color_far.render(gui, renderer);
+    } else if (s_color_mode.value == 3) {
+        if (!s_hide_friendlies.value) {
+            s_color_friendlies.render(gui, renderer);
+        }
     } else if (s_color_mode.value == 2) {
         s_color_enemies.render(gui, renderer);
         if (!s_hide_friendlies.value) {

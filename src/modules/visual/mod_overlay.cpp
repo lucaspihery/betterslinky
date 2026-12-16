@@ -51,6 +51,8 @@ config::FloatSetting s_padding_y{
 config::FloatSetting s_bg_rounding{
     {}, "Rounding", "%.0f px", 1.0f, 0.0f, 0.0f, 16.0f, 6.0f, 0.0f
 };
+constexpr const char* kTextColorModes[2] = {"Custom", "GUI accent"};
+config::ModeSetting s_name_color_mode{{}, "Text color mode", 2, 0, kTextColorModes, 0, 0, false, {}};
 config::ColorSetting s_name_color{
     "Text color",
     {
@@ -317,10 +319,9 @@ void on_gui_render_2d(void* raw_event) noexcept {
 
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
     const NVGcolor bg_color = nvgRGBAf(0.0f, 0.0f, 0.0f, 0.7f);
-    const NVGcolor name_color = nvgRGBf(
-        s_name_color.value.r,
-        s_name_color.value.g,
-        s_name_color.value.b);
+    const math::Color3f name_rgb =
+        (s_name_color_mode.value == 1) ? gui_get_accent_color() : s_name_color.value;
+    const NVGcolor name_color = nvgRGBf(name_rgb.r, name_rgb.g, name_rgb.b);
     const NVGcolor details_color = nvgRGBf(
         s_details_color.value.r,
         s_details_color.value.g,
@@ -393,7 +394,10 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_padding_x.render(gui, renderer);
     s_padding_y.render(gui, renderer);
     s_bg_rounding.render(gui, renderer);
-    s_name_color.render(gui, renderer);
+    s_name_color_mode.render(gui, renderer);
+    if (s_name_color_mode.value == 0) {
+        s_name_color.render(gui, renderer);
+    }
     s_details_color.render(gui, renderer);
     s_lowercase.render(gui, renderer);
     s_show_details.render(gui, renderer);
@@ -411,6 +415,7 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_padding_x.visit(ar, "padding_x");
     s_padding_y.visit(ar, "padding_y");
     s_bg_rounding.visit(ar, "bg_rounding");
+    s_name_color_mode.visit(ar, "name_color_mode");
     s_name_color.visit(ar, "name_color");
     s_details_color.visit(ar, "details_color");
     s_lowercase.visit(ar, "lowercase");

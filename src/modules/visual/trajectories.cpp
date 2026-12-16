@@ -7,6 +7,7 @@
 #include "gui/widgets.hpp"
 #include "minecraft/game_helpers.hpp"
 #include "minecraft/mc_wrappers.hpp"
+#include "modules/module_interop.hpp"
 #include "util/containers.hpp"
 #include "util/math.hpp"
 
@@ -24,6 +25,8 @@ constexpr int32_t kItemEnderPearl = 368;
 config::FloatSetting s_line_width{
     {}, "Line width", "%0.0f px", 1.0f, 0.0f, 1.0f, 4.0f, 1.0f, 0.0f
 };
+constexpr const char* kHitColorModes[2] = {"Custom", "GUI accent"};
+config::ModeSetting s_hit_color_mode{{}, "Hit color mode", 2, 0, kHitColorModes, 0, 0, false, {}};
 config::ColorSetting s_color_hit{"Hit color", {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
 config::ColorSetting s_color_miss{"Miss color", {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
 config::BoolSetting s_render_throwables{{}, "Snowballs/eggs", true, false};
@@ -123,7 +126,9 @@ void on_render_world_3d(void* raw_event) noexcept {
     glEnable(GL_BLEND);
     glLineWidth(s_line_width.value);
 
-    const math::Color3f& color = s_is_hit ? s_color_hit.value : s_color_miss.value;
+    const math::Color3f hit_color =
+        (s_hit_color_mode.value == 1) ? gui_get_accent_color() : s_color_hit.value;
+    const math::Color3f& color = s_is_hit ? hit_color : s_color_miss.value;
     glColor3f(color.r, color.g, color.b);
 
     glEnableClientState(GL_VERTEX_ARRAY);
@@ -334,7 +339,10 @@ void on_post_living_update(void* raw_event) noexcept {
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     gui::widgets::render_section_header(gui, renderer, "Main");
     s_line_width.render(gui, renderer);
-    s_color_hit.render(gui, renderer);
+    s_hit_color_mode.render(gui, renderer);
+    if (s_hit_color_mode.value == 0) {
+        s_color_hit.render(gui, renderer);
+    }
     s_color_miss.render(gui, renderer);
     gui::widgets::render_section_header(gui, renderer, "Render when holding");
     s_render_throwables.render(gui, renderer);
@@ -347,6 +355,7 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
 
 void visit_config(config::ConfigArchive* ar) noexcept {
     s_line_width.visit(ar, "line_width");
+    s_hit_color_mode.visit(ar, "hit_color_mode");
     s_color_hit.visit(ar, "color_hit");
     s_color_miss.visit(ar, "color_miss");
     s_render_throwables.visit(ar, "render_throwables");

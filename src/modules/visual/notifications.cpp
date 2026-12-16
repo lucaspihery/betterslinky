@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "config/settings.hpp"
+#include "gui/gui_internal.hpp"
 #include "gui/gui_renderer.hpp"
 #include "gui/widgets.hpp"
 #include "modules/module_interop.hpp"
@@ -28,9 +29,23 @@ constexpr const char* kProfileActionNames[4] = {
     "Deleted profile",
 };
 
+constexpr float kToastLifetime = 5.0f;
+constexpr float kToastFade = 0.2f;
+
+// Toast kinds. The badge label and colour come from the kind.
+enum ToastKind : int32_t {
+    kToastSuccess  = 0, // profile actions
+    kToastInfo     = 1, // welcome, friends
+    kToastError    = 2,
+    kToastEnabled  = 3,
+    kToastDisabled = 4,
+};
+
+constexpr const char* kPositionOptions[4] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+
 // 112-byte toast slot (@ 0x1803191E0)
 struct ToastEntry {
-    int32_t kind = 0;        // +0x00 (0 = success, 1 = accent, 2 = error)
+    int32_t kind = 0;        // +0x00 (ToastKind)
     char text[104]{};        // +0x04..+0x6B
     float elapsed = 0.0f;    // +0x6C
 };
@@ -44,6 +59,8 @@ config::BoolSetting s_show_move{{}, "Move", true, false};
 config::BoolSetting s_show_block{{}, "Block", true, false};
 config::BoolSetting s_show_visual{{}, "Visual", true, false};
 config::BoolSetting s_show_utility{{}, "Utility", true, false};
+config::ModeSetting s_position{{}, "Position", 4, 0, kPositionOptions, 0, 0, false, {}};
+config::BoolSetting s_progress_bar{{}, "Progress bar", true, false};
 
 std::atomic<uint8_t> s_welcome_shown{0};  // byte_1803191B0
 const char* s_pending_enabled_name = nullptr;  // qword_1803191B8
@@ -90,7 +107,7 @@ void on_module_state_changed(void* raw_event) noexcept {
         }
         uint8_t expected = 0;
         if (s_welcome_shown.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-            ToastEntry& toast = push_toast_slot(1);
+            ToastEntry& toast = push_toast_slot(kToastInfo);
             const char* key_name = input::get_key_name(get_gui_module()->keybind);
             std::snprintf(toast.text, kToastTextMaxChars, "Press %s to open GUI", key_name);
         }
@@ -131,13 +148,13 @@ void on_gui_frame_poll(void* raw_event) noexcept {
         return;
     }
 
-    while (s_toast_count > 0 && s_toasts[s_toast_head % kMaxToasts].elapsed > 5.0f) {
+    while (s_toast_count > 0 && s_toasts[s_toast_head % kMaxToasts].elapsed > kToastLifetime) {
         ++s_toast_head;
         --s_toast_count;
     }
 
     if (s_pending_enabled_count > 0) {
-        ToastEntry& toast = push_toast_slot(1);
+        ToastEntry& toast = push_toast_slot(kToastEnabled);
         if (s_pending_enabled_count == 1) {
             std::snprintf(toast.text, kToastTextMaxChars, "%s %s", "Enabled", s_pending_enabled_name);
         } else {
@@ -147,7 +164,7 @@ void on_gui_frame_poll(void* raw_event) noexcept {
     }
 
     if (s_pending_disabled_count > 0) {
-        ToastEntry& toast = push_toast_slot(1);
+        ToastEntry& toast = push_toast_slot(kToastDisabled);
         if (s_pending_disabled_count == 1) {
             std::snprintf(toast.text, kToastTextMaxChars, "%s %s", "Disabled", s_pending_disabled_name);
         } else {
@@ -166,17 +183,36 @@ void on_gui_frame_poll(void* raw_event) noexcept {
         ToastEntry& toast = s_toasts[(s_toast_head + i) % kMaxToasts];
         toast.elapsed += ev->delta_time;
         const double t = static_cast<double>(toast.elapsed);
-        if (t < 0.2 || t > 4.8) {
+        if (t < kToastFade || t > kToastLifetime - kToastFade) {
             animating = true;
         }
     }
 
-    if (animating) {
+    // The progress bar shrinks every frame, so it needs a redraw for as long as a toast is shown.
+    if (animating || s_progress_bar.value) {
         ev->render_flags |= 3u;
     }
 }
 
-// Matches sub_180056C20
+struct ToastStyle {
+    const char* label;
+    NVGcolor color;
+};
+
+ToastStyle toast_style(int32_t kind) noexcept {
+    const math::Color3f acc = gui_get_accent_color();
+    const NVGcolor accent = nvgRGBf(acc.r, acc.g, acc.b);
+    switch (kind) {
+        case kToastSuccess:  return {"OK", gui::detail::color_success()};
+        case kToastError:    return {"ERROR", gui::detail::color_danger()};
+        case kToastEnabled:  return {"ON", accent};
+        case kToastDisabled: return {"OFF", gui::detail::color_text_muted()};
+        case kToastInfo:
+        default:             return {"INFO", accent};
+    }
+}
+
+// Matches sub_180056C20 (reworked: state badge, progress bar, configurable corner)
 void on_gui_render_2d(void* raw_event) noexcept {
     if (s_toast_count == 0) {
         return;
@@ -189,65 +225,85 @@ void on_gui_render_2d(void* raw_event) noexcept {
     gui::GuiRenderer* renderer = ev->renderer;
     NVGcontext* vg = renderer->vg;
 
-    nvgFontSize(vg, 14.0f);
+    constexpr float kMargin = 12.0f;
+    constexpr float kToastH = 42.0f;
+    constexpr float kSpacing = 8.0f;
+    constexpr float kBadgeMinW = 44.0f;
 
-    float cur_y = 12.0f;
-    constexpr float kBaseX = 12.0f;
+    const bool right = (s_position.value == 1 || s_position.value == 3);
+    const bool bottom = (s_position.value == 2 || s_position.value == 3);
+
+    float cur_y = bottom ? renderer->logical_height - kMargin - kToastH : kMargin;
     for (size_t i = 0; i < s_toast_count; ++i) {
         const ToastEntry& toast = s_toasts[(s_toast_head + i) % kMaxToasts];
-        const double t = static_cast<double>(toast.elapsed);
+        const float t = toast.elapsed;
 
         float anim = 1.0f;
-        if (t < 0.2) {
-            anim = math::smoothstep01(static_cast<float>(t / 0.2));
-        } else if (t > 4.8) {
-            anim = math::smoothstep01(static_cast<float>((5.0 - t) / 0.2));
+        if (t < kToastFade) {
+            anim = math::smoothstep01(t / kToastFade);
+        } else if (t > kToastLifetime - kToastFade) {
+            anim = math::smoothstep01((kToastLifetime - t) / kToastFade);
         }
-        anim = std::fmin(1.0f, anim);
+        anim = math::clampf(0.0f, 1.0f, anim);
+
+        const ToastStyle style = toast_style(toast.kind);
+
+        nvgFontSize(vg, 13.0f);
+        renderer->select_font(gui::kFontBold);
+        const float badge_text_w = nvgTextBounds(vg, 0.0f, 0.0f, style.label, nullptr, nullptr);
+        const float badge_w = std::fmax(kBadgeMinW, badge_text_w + 20.0f);
+
+        nvgFontSize(vg, 14.0f);
+        renderer->select_font(gui::kFontRegular);
+        const float text_w = nvgTextBounds(vg, 0.0f, 0.0f, toast.text, nullptr, nullptr);
+        const float toast_w = badge_w + text_w + 32.0f;
+
+        const float slide = (1.0f - anim) * 100.0f;
+        const float x = right
+            ? renderer->logical_width - kMargin - toast_w + slide
+            : kMargin - slide;
 
         nvgGlobalAlpha(vg, anim);
-        const float x = kBaseX + (1.0f - anim) * -100.0f;
 
-        NVGcolor badge_color{};
-        if (toast.kind == 2) {
-            badge_color = nvgRGBAf(0.8666667f, 0.2784314f, 0.2784314f, 1.0f);
-        } else if (toast.kind == 1) {
-            const math::Color3f acc = gui_get_accent_color();
-            badge_color = nvgRGBf(acc.r, acc.g, acc.b);
-        } else if (toast.kind == 0) {
-            badge_color = nvgRGBAf(0.5490196f, 0.9254902f, 0.16862746f, 1.0f);
-        } else {
-            badge_color = nvgRGBAf(0.8666667f, 0.8666667f, 0.8666667f, 1.0f);
-        }
-
-        const float text_w = nvgTextBounds(vg, 0.0f, 0.0f, toast.text, nullptr, nullptr);
-        const math::Vec4f outer_rect = math::make_rect(x, cur_y, text_w + 102.0f, 42.0f);
-
-        nvgFillColor(vg, nvgRGBAf(0.078431375f, 0.078431375f, 0.078431375f, 1.0f));
+        const math::Vec4f outer_rect = math::make_rect(x, cur_y, toast_w, kToastH);
+        nvgFillColor(vg, gui::detail::color_card_bg());
         renderer->fill_rounded_rect(outer_rect, 20.0f);
 
         const math::Vec4f badge_rect = math::make_rect(
             outer_rect.x + 8.0f,
             outer_rect.y + 8.0f,
-            70.0f,
+            badge_w,
             outer_rect.h - 16.0f);
-
-        nvgFillColor(vg, nvgTransRGBAf(badge_color, 0.15f));
+        nvgFillColor(vg, nvgTransRGBAf(style.color, 0.15f));
         renderer->fill_rounded_rect(badge_rect, 10.0f);
 
-        nvgFillColor(vg, badge_color);
-        renderer->draw_text(badge_rect, gui::kTextAlignCenterMiddle, gui::kFontRegular, "SLINKY");
+        nvgFontSize(vg, 13.0f);
+        nvgFillColor(vg, style.color);
+        renderer->draw_text(badge_rect, gui::kTextAlignCenterMiddle, gui::kFontBold, style.label);
 
         const math::Vec4f msg_rect = math::make_rect(
             badge_rect.x + badge_rect.w + 8.0f,
             outer_rect.y,
             outer_rect.w - badge_rect.w - 16.0f,
             outer_rect.h);
-
-        nvgFillColor(vg, nvgRGBAf(0.8666667f, 0.8666667f, 0.8666667f, 1.0f));
+        nvgFontSize(vg, 14.0f);
+        nvgFillColor(vg, gui::detail::color_text_primary());
         renderer->draw_text(msg_rect, gui::kTextAlignLeftMiddle, gui::kFontRegular, toast.text);
 
-        cur_y += anim * 50.0f;
+        if (s_progress_bar.value) {
+            // Thin bar under the text that empties over the toast's lifetime.
+            const float remaining = math::clampf(0.0f, 1.0f, 1.0f - t / kToastLifetime);
+            const float track_x = outer_rect.x + 18.0f;
+            const float track_w = outer_rect.w - 36.0f;
+            const float bar_y = outer_rect.y + outer_rect.h - 4.0f;
+            nvgFillColor(vg, nvgTransRGBAf(style.color, 0.15f));
+            renderer->fill_rounded_rect(math::make_rect(track_x, bar_y, track_w, 2.0f), 1.0f);
+            nvgFillColor(vg, style.color);
+            renderer->fill_rounded_rect(math::make_rect(track_x, bar_y, track_w * remaining, 2.0f), 1.0f);
+        }
+
+        const float step = anim * (kToastH + kSpacing);
+        cur_y += bottom ? -step : step;
     }
 
     nvgGlobalAlpha(vg, 1.0f);
@@ -262,14 +318,14 @@ void on_profile_action(void* raw_event) noexcept {
 
     const char* action_str = kProfileActionNames[ev->action];
     const char* profile_name = (ev->profile_name != nullptr) ? ev->profile_name : "Default";
-    ToastEntry& toast = push_toast_slot(0);
+    ToastEntry& toast = push_toast_slot(kToastSuccess);
     std::snprintf(toast.text, kToastTextMaxChars, "%s %s", action_str, profile_name);
 }
 
 // Matches sub_1800571A0
 void on_error_notification(void* raw_event) noexcept {
     const auto* ev = static_cast<const events::ErrorNotificationEvent*>(raw_event);
-    ToastEntry& toast = push_toast_slot(2);
+    ToastEntry& toast = push_toast_slot(kToastError);
     if (ev->custom_message != nullptr) {
         std::snprintf(toast.text, kToastTextMaxChars, "%s", ev->custom_message);
     } else {
@@ -280,12 +336,15 @@ void on_error_notification(void* raw_event) noexcept {
 // Matches sub_180057260
 void on_friend_changed(void* raw_event) noexcept {
     const auto* ev = static_cast<const events::FriendChangedEvent*>(raw_event);
-    ToastEntry& toast = push_toast_slot(1);
+    ToastEntry& toast = push_toast_slot(kToastInfo);
     const char* msg = ev->added ? "Friend added" : "Friend removed";
     std::memcpy(toast.text, msg, std::strlen(msg) + 1);
 }
 
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
+    gui::widgets::render_section_header(gui, renderer, "Appearance");
+    s_position.render(gui, renderer);
+    s_progress_bar.render(gui, renderer);
     gui::widgets::render_section_header(gui, renderer, "Hide if");
     s_hide_ingame.render(gui, renderer);
     s_hide_hold_notifs.render(gui, renderer);
@@ -307,6 +366,8 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_show_block.visit(ar, "show_block");
     s_show_visual.visit(ar, "show_visual");
     s_show_utility.visit(ar, "show_utility");
+    s_position.visit(ar, "position");
+    s_progress_bar.visit(ar, "progress_bar");
 }
 
 events::Module create_module() noexcept {
