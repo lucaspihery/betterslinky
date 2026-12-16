@@ -27,9 +27,6 @@ config::FloatSetting s_intensity{
 };
 config::BoolSetting s_occluded_only{{}, "Occluded only", false, false};
 config::BoolSetting s_ignore_friends{{}, "Ignore friends", false, false};
-config::BoolSetting s_hide_in_inventory{{}, "Hide in inventory", true, false};
-
-bool s_in_gui = false;
 
 // ---------------------------------------------------------------------------
 // Silhouette glow renderer
@@ -502,15 +499,6 @@ void on_render_world_3d(void* raw_event) noexcept {
     composite_glow();
 }
 
-void on_game_tick(void* raw_event) noexcept {
-    if (!s_hide_in_inventory.value) {
-        s_in_gui = false;
-        return;
-    }
-    events::GameContext* ctx = static_cast<events::ContextEvent*>(raw_event)->ctx;
-    s_in_gui = !ctx->in_game_focus;
-}
-
 void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     gui::widgets::render_section_header(gui, renderer, "Outline");
     s_mode.render(gui, renderer);
@@ -520,7 +508,6 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     gui::widgets::render_section_header(gui, renderer, "Filters");
     s_occluded_only.render(gui, renderer);
     s_ignore_friends.render(gui, renderer);
-    s_hide_in_inventory.render(gui, renderer);
 }
 
 void visit_config(config::ConfigArchive* ar) noexcept {
@@ -530,7 +517,6 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_intensity.visit(ar, "intensity");
     s_occluded_only.visit(ar, "occluded_only");
     s_ignore_friends.visit(ar, "ignore_friends");
-    s_hide_in_inventory.visit(ar, "hide_in_inventory");
 }
 
 int format_hud_tag(char* out_buf) noexcept {
@@ -542,7 +528,6 @@ events::Module create_module() noexcept {
     mod.name = "Outline";
     mod.description = "Draws a glowing contour around players.";
     mod.category = events::ModuleCategory::Visual;
-    mod.events[events::kEventGameTick] = {&on_game_tick, 0};
     mod.events[events::kEventRenderWorld3D] = {&on_render_world_3d, 0};
     mod.render_settings = &render_settings;
     mod.visit_config = &visit_config;
@@ -563,10 +548,6 @@ void outline_render_living_model(
     float partial_ticks) noexcept
 {
     if (!get_outline_module()->enabled) {
-        return;
-    }
-
-    if (s_in_gui) {
         return;
     }
 
