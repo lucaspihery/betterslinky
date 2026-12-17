@@ -28,6 +28,8 @@ constexpr double kBucketReach = 4.5;
 // Margin kept from each side of the water cube when checking that the view ray lands in it
 // (a source block's surface is at 8/9 of the block height).
 constexpr double kRetrieveHitInset = 0.2;
+// Same margin for the ground block when placing (only its top face is reachable from above).
+constexpr double kPlaceHitInset = 0.1;
 constexpr int32_t kGroundScanDepth = 3;
 
 // Lazily resolved Entity.isBurning() method
@@ -140,6 +142,7 @@ struct BucketPlacementModule {
     config::BoolSetting require_not_burning{{}, "Target not burning", true, true};
     config::BoolSetting use_ghost_hand{{}, "Ghost Hand", true, true};
     config::BoolSetting anti_self{{}, "Anti self", true, true};
+    config::FloatSetting water_ground_tolerance{{}, "Water ground tolerance", "%.2f blocks", 0.05f, 0.0f, 0.0f, 2.5f, 1.0f, 1.0f};
     config::BoolSetting debug_water{{}, "Debug Water", true, false};
 
     BucketPlacementModule() noexcept {
@@ -564,6 +567,20 @@ void finish_lava(events::GameContext* ctx) noexcept {
 
 // --- Water self-extinguish trigger ---
 
+// Ground block under the local player when it is within the water ground tolerance, in reach,
+// and the block above it is free for the water. Mirrors the lava "Target on ground" check.
+bool find_water_spot(events::GameContext* ctx, mc::Vec3i* out_ground, double* out_height) noexcept {
+    mc::Vec3i ground{};
+    double height = 0.0;
+    if (!find_ground_below(ctx, ctx->local_player, &ground, &height)) return false;
+    if (out_height != nullptr) *out_height = height;
+    if (height > static_cast<double>(s_mod.water_ground_tolerance.value)) return false;
+    if (!block_top_in_reach(ctx, ground)) return false;
+    if (block_id_at(ctx, ground.x, ground.y + 1, ground.z) != 0) return false;
+    *out_ground = ground;
+    return true;
+}
+
 void try_start_water(events::GameContext* ctx) noexcept {
     if (!s_mod.enable_water.value) return;
     if (s_water_state != WaterState::Idle) return;
@@ -574,14 +591,14 @@ void try_start_water(events::GameContext* ctx) noexcept {
     const bool dbg = s_mod.debug_water.value;
 
     const bool burning = entity_is_burning(jni, ctx->local_player);
-    const bool on_ground = mc::entity_is_on_ground(jni, ctx->local_player);
-
     if (!burning) {
         return;
     }
 
-    if (!on_ground) {
-        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water] burning but NOT on ground, skip");
+    mc::Vec3i ground{};
+    double height = -1.0;
+    if (!find_water_spot(ctx, &ground, &height)) {
+        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water] burning but no ground within tolerance (h=%.2f), skip", height);
         return;
     }
 
@@ -592,17 +609,10 @@ void try_start_water(events::GameContext* ctx) noexcept {
     }
 
     const math::Vec3d pos = mc::entity_get_position(jni, ctx->local_player);
-    const int32_t bx = static_cast<int32_t>(std::floor(pos.x));
-    const int32_t by = static_cast<int32_t>(std::floor(pos.y)) - 1;
-    const int32_t bz = static_cast<int32_t>(std::floor(pos.z));
-
-    jobject block_below = mc::world_get_block(jni, ctx->world, bx, by, bz);
-    if (block_below == nullptr) return;
-    const int32_t block_id = mc::block_get_id(jni, block_below);
-    if (block_id == 0) {
-        if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "b[Water] block below (%d,%d,%d) is air", bx, by, bz);
-        return;
-    }
+    const int32_t bx = ground.x;
+    const int32_t by = ground.y;
+    const int32_t bz = ground.z;
+    const int32_t block_id = block_id_at(ctx, bx, by, bz);
 
     if (!mc::try_acquire_hotbar_lock(&s_mod.base)) {
         if (dbg) mc::print_client_chat(jni, "\xC2\xA7" "c[Water] hotbar lock denied");
@@ -670,6 +680,14 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
                 return;
             }
 
+            // Follow the ground under us while moving, like lava follows the target's feet.
+            mc::Vec3i ground{};
+            const bool ground_ok = find_water_spot(ctx, &ground, nullptr);
+            if (ground_ok) {
+                s_water_target_block = ground;
+                s_water_place_block = {ground.x, ground.y + 1, ground.z};
+            }
+
             const math::Vec3d eye_pos = mc::vec3_to_vec3d(
                 jni, mc::living_get_position_eyes(jni, ctx->local_player));
             const math::Vec2f cur_rot = math::vec2_add(
@@ -690,13 +708,21 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
             mc::queue_aim_rotation_delta(delta);
             s_spoof_active = true;
 
+            // While moving, the steep downward angle shifts by several degrees per tick, so the
+            // 1.5 deg settle check lagged for many ticks. Arm as soon as last tick's rotation already
+            // lands on the ground block; the click still checks the crosshair hits that exact block.
             const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
             const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
-            if (abs_dy < kSettleAngle && abs_dp < kSettleAngle) {
+            const bool settled = abs_dy < kSettleAngle && abs_dp < kSettleAngle;
+            const bool on_block = look_ray_hits_block(
+                eye_pos, cur_rot, s_water_target_block, kPlaceHitInset, kBucketReach);
+            if (ground_ok && (settled || on_block)) {
                 s_armed = true;
             }
 
             if (dbg) {
+                mc::print_client_chat(jni,
+                    "\xC2\xA7" "b[Water/aim] AimPlace ground=%d onBlock=%d", ground_ok ? 1 : 0, on_block ? 1 : 0);
                 mc::print_client_chat(jni,
                     "\xC2\xA7" "b[Water/aim] AimPlace eye=(%.1f,%.1f,%.1f) aim=(%.1f,%.1f,%.1f)",
                     eye_pos.x, eye_pos.y, eye_pos.z, aim_x, aim_y, aim_z);
@@ -1004,6 +1030,9 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_mod.require_not_burning.render(gui, renderer);
     s_mod.anti_self.render(gui, renderer);
 
+    gui::widgets::render_section_header(gui, renderer, "Water Safety");
+    s_mod.water_ground_tolerance.render(gui, renderer);
+
     gui::widgets::render_section_header(gui, renderer, "Integration");
     s_mod.use_ghost_hand.render(gui, renderer);
 
@@ -1027,6 +1056,7 @@ void visit_config(config::ConfigArchive* archive) noexcept {
     s_mod.require_not_burning.visit(archive, "require_not_burning");
     s_mod.use_ghost_hand.visit(archive, "use_ghost_hand");
     s_mod.anti_self.visit(archive, "anti_self");
+    s_mod.water_ground_tolerance.visit(archive, "water_ground_tolerance");
     s_mod.debug_water.visit(archive, "debug_water");
 }
 
