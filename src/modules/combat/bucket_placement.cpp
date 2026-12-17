@@ -25,6 +25,9 @@ constexpr uint32_t kAimPriority = 800;
 constexpr float kSettleAngle = 1.5f;
 constexpr int32_t kAimTimeoutTicks = 20;
 constexpr double kBucketReach = 4.5;
+// Margin kept from each side of the water cube when checking that the view ray lands in it
+// (a source block's surface is at 8/9 of the block height).
+constexpr double kRetrieveHitInset = 0.2;
 constexpr int32_t kGroundScanDepth = 3;
 
 // Lazily resolved Entity.isBurning() method
@@ -282,6 +285,22 @@ bool aim_towards(events::GameContext* ctx, const math::Vec3d& point) noexcept {
     const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
     const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
     return abs_dy < kSettleAngle && abs_dp < kSettleAngle;
+}
+
+// True when a ray from eye along rot reaches block's cube (shrunk by inset on each side) within reach.
+bool look_ray_hits_block(const math::Vec3d& eye, math::Vec2f rot, const mc::Vec3i& block,
+                         double inset, double reach) noexcept {
+    const double yaw = static_cast<double>(rot.x) * math::kPi / 180.0;
+    const double pitch = static_cast<double>(rot.y) * math::kPi / 180.0;
+    const double cp = std::cos(pitch);
+    const math::Vec3d ray = math::make_vec3(
+        -std::sin(yaw) * cp * reach,
+        -std::sin(pitch) * reach,
+        std::cos(yaw) * cp * reach);
+    const math::AABB box = math::make_aabb(
+        math::make_vec3(block.x + inset, block.y + inset, block.z + inset),
+        math::make_vec3(block.x + 1.0 - inset, block.y + 1.0 - inset, block.z + 1.0 - inset));
+    return math::aabb_raycast_segment(box, eye, ray, nullptr);
 }
 
 // First non-air block under the entity (up to kGroundScanDepth deep) and the entity's height above it.
@@ -749,16 +768,24 @@ void tick_water_aim(events::GameContext* ctx) noexcept {
             mc::queue_aim_rotation_delta(delta);
             s_spoof_active = true;
 
+            // The water sits in the player's own feet block, so we look almost straight down: any drift
+            // (e.g. momentum decaying in the water) swings the desired yaw/pitch by a few degrees each
+            // tick and the angle check never settles. The block is ~1 block away and 1 block wide, so
+            // instead arm as soon as last tick's rotation already lands well inside the water cube; the
+            // rotation applied for the click is even closer to its center.
             const float abs_dy = delta.x < 0.0f ? -delta.x : delta.x;
             const float abs_dp = delta.y < 0.0f ? -delta.y : delta.y;
-            if (abs_dy < kSettleAngle && abs_dp < kSettleAngle) {
+            const bool settled = abs_dy < kSettleAngle && abs_dp < kSettleAngle;
+            const bool on_block = look_ray_hits_block(
+                eye_pos, cur_rot, s_water_place_block, kRetrieveHitInset, kBucketReach);
+            if (settled || on_block) {
                 s_armed = true;
             }
 
             if (dbg) {
                 mc::print_client_chat(jni,
-                    "\xC2\xA7" "b[Water/aim] AimRetrieve delta=(%.2f,%.2f) armed=%d",
-                    delta.x, delta.y, s_armed ? 1 : 0);
+                    "\xC2\xA7" "b[Water/aim] AimRetrieve delta=(%.2f,%.2f) onBlock=%d armed=%d",
+                    delta.x, delta.y, on_block ? 1 : 0, s_armed ? 1 : 0);
             }
             break;
         }
