@@ -42,8 +42,16 @@ int32_t s_strafe_sign = 0;
 
 bool s_render_indicator = false;
 math::Vec3d s_indicator_origin{};
+jobject s_indicator_target = nullptr;  // global ref: the indicator follows this entity while it is shown
 float s_indicator_displaced_yaw = 0.0f;
 double s_indicator_spawn_time = 0.0;
+
+void release_indicator_target(JNIEnv* env) noexcept {
+    if (s_indicator_target != nullptr && env != nullptr) {
+        env->DeleteGlobalRef(s_indicator_target);
+    }
+    s_indicator_target = nullptr;
+}
 
 void on_outgoing_packet(void* event) noexcept;
 void on_rotation_spoof_query(void* event) noexcept;
@@ -387,7 +395,10 @@ void on_pre_attack_or_use_entity(void* event) noexcept {
     mc::apply_pending_aim_rotation(ctx->jni, ctx->local_player, false);
 
     if (s_mod.show_indicator.value) {
-        // Anchor at the hit position: the target then visibly travels along the arrow.
+        // Track the target so the indicator stays centred on it while it moves.
+        JNIEnv* env = ctx->jni->env;
+        release_indicator_target(env);
+        s_indicator_target = env->NewGlobalRef(target_mp);
         s_indicator_origin = mc::entity_get_position(ctx->jni, target_mp);
         s_indicator_displaced_yaw = s_saved_rotation.x + yaw_delta;
         s_indicator_spawn_time = time::now_seconds();
@@ -467,6 +478,9 @@ void on_module_state_changed(void* event) noexcept {
     s_displaced_prev_tick = false;
     s_aimed_at_target_on_attack = false;
     s_render_indicator = false;
+    if (ctx != nullptr && ctx->jni != nullptr) {
+        release_indicator_target(ctx->jni->env);
+    }
     s_hold_outbound.store(false, std::memory_order_seq_cst);
 }
 
@@ -519,18 +533,37 @@ void on_render_world_3d(void* event) noexcept {
     if (!s_render_indicator) {
         return;
     }
+    auto* ev = static_cast<events::RenderWorld3DEvent*>(event);
+    events::JniContext* jni = ev->ctx != nullptr ? ev->ctx->jni : nullptr;
+    JNIEnv* env = jni != nullptr ? jni->env : nullptr;
+
     if (!s_mod.show_indicator.value) {
         s_render_indicator = false;
+        release_indicator_target(env);
         return;
     }
 
     const float t = static_cast<float>(time::now_seconds() - s_indicator_spawn_time);
     if (t < 0.0f || t >= static_cast<float>(kIndicatorTotalTime)) {
         s_render_indicator = false;
+        release_indicator_target(env);
         return;
     }
 
-    auto* ev = static_cast<events::RenderWorld3DEvent*>(event);
+    // Follow the target at render rate: interpolate its last-tick and current positions with the
+    // frame's partial ticks, exactly like Minecraft draws the player model, so the centre stays glued
+    // to its feet. If the entity can't be read anymore, keep the last known position.
+    if (s_indicator_target != nullptr && jni != nullptr) {
+        const math::Vec3d prev = mc::entity_get_prev_position(jni, s_indicator_target);
+        const math::Vec3d cur = mc::entity_get_position(jni, s_indicator_target);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            release_indicator_target(env);
+        } else {
+            s_indicator_origin = math::vec3_lerp(prev, cur, static_cast<double>(ev->partial_ticks));
+        }
+    }
+
     const math::Vec3d rel = math::vec3_sub(s_indicator_origin, ev->render_pos);
 
     const double yaw_rad = static_cast<double>(s_indicator_displaced_yaw) * kDeg2Rad;
