@@ -100,3 +100,14 @@ cmake --build build --parallel
 ### Outputs
 - `build/libslinky.dll` — Clean, standalone x64 client DLL ready to inject into Minecraft 1.7.10 or 1.8.9 (Vanilla, Forge, OptiFine, or Lunar/MCP). Contains **zero** vendor/auth/telemetry/anti-debug code.
 - `build/libslinky_vendor.a` — Standalone static archive built solely to verify that the reconstructed reference code in [`src/vendor/`](src/vendor/) compiles cleanly.
+
+### One-line PowerShell Installer
+
+With Minecraft open and a world loaded, run in PowerShell:
+
+```powershell
+irm https://github.com/lucaspihery/betterslinky/releases/latest/download/install.ps1 | iex
+```
+
+Downloads `libslinky.dll` from the latest release and injects it — no exe needed.
+See [`installer/README.md`](installer/README.md) for details.

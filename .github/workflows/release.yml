@@ -1,0 +1,43 @@
+name: Release
+
+# Push a version tag to build the DLL + injector and publish a release that the
+# one-line PowerShell installer can download from.
+#
+#   git tag v2.0.0 && git push origin v2.0.0
+#
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Build DLL and injector
+        shell: cmd
+        run: build.bat --no-pause
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/libslinky.dll
+            build/BetterSlinky.exe
+            installer/install.ps1
+          fail_on_unmatched_files: true
