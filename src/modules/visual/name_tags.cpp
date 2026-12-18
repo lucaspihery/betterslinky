@@ -21,19 +21,20 @@ namespace {
 constexpr size_t kMaxCachedNameTags = 100;
 constexpr size_t kEquipmentSlotCount = 5;
 constexpr int32_t kMaxParsedEnchants = 25;
-constexpr int32_t kMaxDisplayedEnchants = 4;
 
 // Below these on-screen sizes (in pixels) a part of the tag cannot be made out, so it is not drawn.
 constexpr float kMinTextPixels = 1.0f;        // name text height
 constexpr float kMinItemPixels = 3.0f;        // equipment icon size
-constexpr float kMinEnchantTextPixels = 2.0f; // enchantment label height
-// Enchantment labels: drawn above each item, at this scale, one line every kEnchantLineUnits.
-constexpr float kEnchantScale = 0.75f;
-constexpr float kEnchantLineUnits = 7.0f;
-// Highest point of a tag above its anchor, in tag units: items at -32, enchantment labels above them.
-constexpr float kTagTopUnits = 32.0f + kEnchantLineUnits * kMaxDisplayedEnchants + 2.0f;
+constexpr float kMinEnchantTextPixels = 2.0f; // enchantment level digit height
+// The protection or sharpness level: a big outlined digit on the top-right corner of the item.
+constexpr float kLevelScale = 1.25f;
+constexpr float kLevelOverhangUnits = 3.0f; // how far the digit rises above the item's top edge
+// Highest point of a tag above its anchor, in tag units: items at -32, the level digit just above.
+constexpr float kTagTopUnits = 32.0f + kLevelOverhangUnits + 2.0f;
 
-// Protection-type enchantments (Protection, Fire, Blast, Projectile), shown in a colour by level.
+constexpr int16_t kEnchantSharpness = 16;
+
+// Protection-type enchantments (Protection, Fire, Blast, Projectile).
 bool is_protection_enchant(int16_t id) noexcept {
     return id >= 0 && id <= 4 && id != 2; // 2 is Feather Falling
 }
@@ -48,31 +49,6 @@ int32_t protection_level_color(int32_t level) noexcept {
 constexpr const char* kHealthFormatOptions[2] = {
     "HP (0-20)",
     "Hearts (0.0-10.0)",
-};
-
-// Enchantment short display names indexed by enchantment ID 0..62 (@ 0x18016FDF0)
-constexpr const char* kEnchantShortNames[63] = {
-    "Pr", "FP", "FF", "BP", "PP", "Re", "AA", "Th",
-    "DS", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    "Sh", "Sm", "BA", "Kn", "FA", "Lo", nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    "Ef", "ST", "Un", "Fo", nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    "Po", "Pu", "Fl", "In", nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr, "LS", "Lu",
-};
-
-// Enchantment sort priority indexed by enchantment ID 0..62 (@ 0x180170040)
-constexpr int32_t kEnchantSortOrder[63] = {
-    0, 3, 1, 4, 3, 4, 3, 2, 2, 0, 0, 0, 0, 0, 0, 0,
-    0, 4, 4, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-};
-
-struct EnchantEntry {
-    int16_t id = 0;
-    int16_t level = 0;
 };
 
 struct EquipmentSlotCache {
@@ -320,20 +296,6 @@ int compare_nametags_by_dist(const void* a, const void* b) noexcept {
     return static_cast<int>(nb->dist - na->dist);
 }
 
-// Matches sub_18005EE60
-int compare_enchant_entries(const void* a, const void* b) noexcept {
-    const auto* ea = static_cast<const EnchantEntry*>(a);
-    const auto* eb = static_cast<const EnchantEntry*>(b);
-    // Protection (any kind) always comes first, so it is the top label and never cut off.
-    const bool pa = is_protection_enchant(ea->id);
-    const bool pb = is_protection_enchant(eb->id);
-    if (pa != pb) {
-        return pa ? -1 : 1;
-    }
-    const int32_t by_order = kEnchantSortOrder[ea->id] - kEnchantSortOrder[eb->id];
-    return by_order != 0 ? by_order : ea->id - eb->id;
-}
-
 // Matches sub_18005D5E0
 void on_module_state_changed(void* raw_event) noexcept {
     const auto* ev = static_cast<const events::ModuleStateChangedEvent*>(raw_event);
@@ -408,7 +370,7 @@ void on_render_world_2d(void* raw_event) noexcept {
             // Items and enchantment labels too small to make out are not drawn: they are the costly part.
             const bool draw_items = s_show_equipment.value && final_scale * 16.0f >= kMinItemPixels;
             const bool draw_enchants = draw_items && s_show_enchants.value &&
-                final_scale * 8.0f * kEnchantScale >= kMinEnchantTextPixels;
+                final_scale * 7.0f * kLevelScale >= kMinEnchantTextPixels;
 
             glPushMatrix();
             glTranslatef(screen.x, screen.y, inv_w_half * 100.0f);
@@ -496,17 +458,17 @@ void on_render_world_2d(void* raw_event) noexcept {
 
                 glColor3f(1.0f, 1.0f, 1.0f);
 
-                // Labels stacked above each item (they used to sit on top of the icon, at half
-                // scale), on a dark backing, with the protection level coloured by its level.
+                // One big outlined digit per item: its protection level (armour) or sharpness level
+                // (sword), coloured by level. Nothing for an item that has neither.
                 if (draw_enchants) {
-                    // No depth test: the backing and its text share one depth and sit above the items.
+                    // No depth test: the digit sits on top of the item icon.
                     if (ev->is_hand_pass) {
                         minecraft::gl_state_disable_depth(ctx->jni);
                     } else {
                         glDisable(GL_DEPTH_TEST);
                     }
-                    glScalef(kEnchantScale, kEnchantScale, 1.0f);
-                    const float inv = 1.0f / kEnchantScale;
+                    glScalef(kLevelScale, kLevelScale, 1.0f);
+                    const float inv = 1.0f / kLevelScale;
                     int32_t base_x = -(entry.equipped_count * 8);
                     for (size_t s = 0; s < kEquipmentSlotCount; ++s) {
                         const EquipmentSlotCache& slot = entry.slots[s];
@@ -514,43 +476,19 @@ void on_render_world_2d(void* raw_event) noexcept {
                             continue;
                         }
                         if (slot.enchant_labels != nullptr && slot.enchant_count > 0) {
-                            const float x = static_cast<float>(base_x) * inv;
-                            const float bottom = -33.0f * inv;
-                            const float line = kEnchantLineUnits * inv;
-                            const float top = bottom - line * static_cast<float>(slot.enchant_count);
-
-                            if (ev->is_hand_pass) {
-                                minecraft::gl_state_disable_texture_2d(ctx->jni);
-                                minecraft::gl_state_color(ctx->jni, 0.0f, 0.0f, 0.0f, 0.55f);
-                            } else {
-                                glDisable(GL_TEXTURE_2D);
-                                glColor4f(0.0f, 0.0f, 0.0f, 0.55f);
-                            }
-                            const float right = x + 16.0f * inv;
-                            glBegin(GL_TRIANGLE_STRIP);
-                            glVertex2f(x, bottom);
-                            glVertex2f(right, bottom);
-                            glVertex2f(x, top - 1.0f);
-                            glVertex2f(right, top - 1.0f);
-                            glEnd();
-                            if (ev->is_hand_pass) {
-                                minecraft::gl_state_enable_texture_2d(ctx->jni);
-                                minecraft::gl_state_color(ctx->jni, 1.0f, 1.0f, 1.0f, 1.0f);
-                            } else {
-                                glEnable(GL_TEXTURE_2D);
-                                glColor3f(1.0f, 1.0f, 1.0f);
-                            }
-
-                            float y = top;
-                            for (int32_t k = 0; k < slot.enchant_count; ++k) {
-                                const bool is_prot = slot.protection_label == k + 1;
-                                const int32_t color = is_prot
-                                    ? protection_level_color(slot.protection_level)
-                                    : static_cast<int32_t>(0xFFDDDDDDu);
+                            const jstring digit = slot.enchant_labels[0];
+                            const float width = (slot.protection_level >= 10) ? 11.0f : 5.0f;
+                            const float x = static_cast<float>(base_x + 17) * inv - width;
+                            const float y = (-32.0f - kLevelOverhangUnits) * inv;
+                            constexpr float kOutline[4][2] = {{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f}};
+                            for (const auto& o : kOutline) {
                                 minecraft::font_renderer_draw_string(
-                                    ctx->jni, font_renderer, slot.enchant_labels[k], x + 1.0f, y, color, true);
-                                y += line;
+                                    ctx->jni, font_renderer, digit, x + o[0], y + o[1],
+                                    static_cast<int32_t>(0xFF000000u), false);
                             }
+                            minecraft::font_renderer_draw_string(
+                                ctx->jni, font_renderer, digit, x, y,
+                                protection_level_color(slot.protection_level), false);
                         }
                         base_x += 16;
                     }
@@ -616,7 +554,6 @@ void on_post_living_update(void* raw_event) noexcept {
 
     char text_buf[192]{};
     char ench_buf[8]{};
-    EnchantEntry temp_enchants[kMaxParsedEnchants]{};
 
     for (int32_t i = 0; i < minecraft::java_list_size(ctx->jni, player_list); ++i) {
         jobject entity = minecraft::java_list_get(ctx->jni, player_list, i);
@@ -793,65 +730,47 @@ void on_post_living_update(void* raw_event) noexcept {
                     continue;
                 }
 
+                // The level to show: protection (any kind) on armour, sharpness on a weapon.
                 const int32_t raw_count = minecraft::nbt_tag_list_count(ctx->jni, tag_list);
                 const int32_t scan_limit = std::min<int32_t>(raw_count, kMaxParsedEnchants);
-                int32_t valid_count = 0;
-
+                int32_t protection = 0;
+                int32_t sharpness = 0;
                 for (int32_t e = 0; e < scan_limit; ++e) {
                     jobject compound = minecraft::nbt_tag_list_get_compound_at(ctx->jni, tag_list, e);
                     const int16_t ench_id = minecraft::nbt_tag_compound_get_short(ctx->jni, compound, id_key);
-                    if (static_cast<uint16_t>(ench_id) > 62u || kEnchantShortNames[ench_id] == nullptr) {
+                    if (!is_protection_enchant(ench_id) && ench_id != kEnchantSharpness) {
                         continue;
                     }
-
-                    int16_t ench_lvl = minecraft::nbt_tag_compound_get_short(ctx->jni, compound, lvl_key);
-                    if (ench_lvl <= 0) {
-                        ench_lvl = 0;
-                    } else if (ench_lvl >= 99) {
-                        ench_lvl = 99;
+                    const int32_t lvl = std::clamp<int32_t>(
+                        minecraft::nbt_tag_compound_get_short(ctx->jni, compound, lvl_key), 0, 99);
+                    if (ench_id == kEnchantSharpness) {
+                        sharpness = std::max(sharpness, lvl);
+                    } else {
+                        protection = std::max(protection, lvl);
                     }
-
-                    temp_enchants[valid_count++] = {ench_id, ench_lvl};
                 }
-
-                if (valid_count <= 0) {
+                const int32_t level = (protection > 0) ? protection : sharpness;
+                if (level <= 0) {
                     continue;
                 }
 
-                std::qsort(temp_enchants, static_cast<size_t>(valid_count), sizeof(EnchantEntry), &compare_enchant_entries);
-                const int32_t display_count = std::min<int32_t>(valid_count, kMaxDisplayedEnchants);
-                auto* labels = static_cast<jstring*>(
-                    util::zero_alloc(static_cast<size_t>(display_count), sizeof(jstring)));
+                auto* labels = static_cast<jstring*>(util::zero_alloc(1, sizeof(jstring)));
                 dst.slots[s].enchant_labels = labels;
                 if (labels == nullptr) {
                     break;
                 }
-
-                bool alloc_failed = false;
-                for (int32_t e = 0; e < display_count; ++e) {
-                    const uint16_t eid = static_cast<uint16_t>(temp_enchants[e].id);
-                    const char* short_name = (eid <= 62u) ? kEnchantShortNames[eid] : nullptr;
-                    std::snprintf(ench_buf, 6, "%s %d", short_name, static_cast<int>(temp_enchants[e].level));
-                    jstring local_lbl = env->NewStringUTF(ench_buf);
-                    if (local_lbl == nullptr) {
-                        alloc_failed = true;
-                        break;
-                    }
-                    jstring global_lbl = static_cast<jstring>(env->NewGlobalRef(local_lbl));
-                    if (global_lbl == nullptr) {
-                        alloc_failed = true;
-                        break;
-                    }
-                    labels[e] = global_lbl;
-                    ++dst.slots[s].enchant_count;
-                    if (dst.slots[s].protection_label == 0 && is_protection_enchant(temp_enchants[e].id)) {
-                        dst.slots[s].protection_label = static_cast<uint8_t>(e + 1);
-                        dst.slots[s].protection_level = static_cast<uint8_t>(temp_enchants[e].level);
-                    }
-                }
-                if (alloc_failed) {
+                std::snprintf(ench_buf, sizeof(ench_buf), "%d", static_cast<int>(level));
+                jstring local_lbl = env->NewStringUTF(ench_buf);
+                jstring global_lbl = (local_lbl != nullptr)
+                    ? static_cast<jstring>(env->NewGlobalRef(local_lbl))
+                    : nullptr;
+                if (global_lbl == nullptr) {
                     break;
                 }
+                labels[0] = global_lbl;
+                dst.slots[s].enchant_count = 1;
+                dst.slots[s].protection_label = 1;
+                dst.slots[s].protection_level = static_cast<uint8_t>(level);
             }
         }
 
