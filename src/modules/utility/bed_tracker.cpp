@@ -32,6 +32,8 @@ constexpr int kScanRadius = 25;
 constexpr double kScanDelaySeconds = 3.0; // Between the spawn position packet and the bed search.
 constexpr int kEnderPearlEntityType = 14;
 constexpr int kEnderPearlItemId = 368;
+constexpr double kBedCheckInterval = 0.5; // Seconds between two looks at the bed block.
+constexpr size_t kMaxHudPlayers = 5;
 
 // UTF-16 server messages announcing the start of a BedWars game (§ = formatting code prefix).
 constexpr const char16_t* kGameStartMessages[] = {
@@ -74,6 +76,7 @@ config::BoolSetting s_macro_pearl{{}, "Command on ender pearl", false, false, {}
 config::ModeSetting s_macro_command{{}, "Command", 4, 0, kMacroCommands, 0, 0, false, {}};
 config::FloatSetting s_macro_delay{{}, "Command delay", "%.0f s", 1.0f, 0.0f, 1.0f, 10.0f, 1.0f, 1.0f};
 config::BoolSetting s_hud{{}, "Show HUD", true, true, {}};
+config::BoolSetting s_hud_players{{}, "Show nearby players", true, true, {}};
 config::ModeSetting s_hud_corner{{}, "Position", 4, 0, kHudCorners, 0, 0, false, {}};
 config::FloatSetting s_hud_scale{{}, "Scale", "%.2fx", 0.05f, 0.0f, 0.5f, 1.5f, 1.0f, 1.0f};
 
@@ -92,7 +95,16 @@ std::vector<PacketClassInfo> s_packet_classes;
 // Game thread state.
 jobject s_world = nullptr; // GlobalRef
 bool s_has_bed = false;
+bool s_bed_destroyed = false; // The bed was found, then broken: no more alerts this game.
+int s_bed_missing_checks = 0;
+double s_next_bed_check = 0.0;
 minecraft::Vec3i s_bed{};
+// Enemies within alert range of the bed, nearest first, for the HUD.
+struct NearbyPlayer {
+    std::string display;
+    int distance;
+};
+std::vector<NearbyPlayer> s_nearby_players;
 int s_distance = 0;
 double s_last_macro = 0.0;
 double s_volume_preview_at = 0.0; // GUI thread: pending volume preview.
@@ -211,6 +223,10 @@ void on_incoming_packet(void* raw_event) noexcept {
 
 void reset_game_state() {
     s_has_bed = false;
+    s_bed_destroyed = false;
+    s_bed_missing_checks = 0;
+    s_next_bed_check = 0.0;
+    s_nearby_players.clear();
     s_alert_times.clear();
     s_seen_pearls.clear();
     s_team_players.clear();
@@ -246,6 +262,49 @@ void send_chat_command(events::GameContext* ctx, const char* command) noexcept {
     }
 }
 
+// True when the chunk holding the bed is loaded and the bed block is gone. An unloaded chunk
+// (the client returns an empty chunk full of air) says nothing, so it never counts as destroyed.
+bool bed_block_is_gone(events::GameContext* ctx) noexcept {
+    events::JniContext* jni = ctx->jni;
+    JNIEnv* env = jni->env;
+    if (env->PushLocalFrame(16) != 0) {
+        env->ExceptionClear();
+        return false;
+    }
+    bool gone = false;
+    jobject chunk = minecraft::world_get_chunk_from_chunk_coords(jni, ctx->world, s_bed.x >> 4, s_bed.z >> 4);
+    if (chunk != nullptr && env->ExceptionCheck() == JNI_FALSE) {
+        jclass chunk_class = env->GetObjectClass(chunk);
+        const bool real_chunk = env->IsSameObject(chunk_class, jni->mappings->cls_chunk) != JNI_FALSE;
+        if (real_chunk) {
+            jobject block = minecraft::world_get_block(jni, ctx->world, s_bed.x, s_bed.y, s_bed.z);
+            if (block != nullptr && env->ExceptionCheck() == JNI_FALSE) {
+                gone = minecraft::block_get_id(jni, block) != kBedBlockId;
+            }
+        }
+    }
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        gone = false;
+    }
+    env->PopLocalFrame(nullptr);
+    return gone;
+}
+
+// Two missing looks in a row (half a second apart) mark the bed as destroyed.
+void check_bed(events::GameContext* ctx, double now) noexcept {
+    if (now < s_next_bed_check) {
+        return;
+    }
+    s_next_bed_check = now + kBedCheckInterval;
+    s_bed_missing_checks = bed_block_is_gone(ctx) ? s_bed_missing_checks + 1 : 0;
+    if (s_bed_missing_checks >= 2) {
+        s_bed_destroyed = true;
+        s_nearby_players.clear();
+        alert(ctx->jni, SEC "cYour bed was destroyed. " SEC "7Alerts are off until the next game.");
+    }
+}
+
 void scan_for_bed(events::GameContext* ctx) noexcept {
     const math::AABB box = minecraft::aabb_to_aabb(
         ctx->jni, minecraft::entity_get_bounding_box(ctx->jni, ctx->local_player));
@@ -261,6 +320,8 @@ void scan_for_bed(events::GameContext* ctx) noexcept {
     }
     s_bed = bed;
     s_has_bed = true;
+    s_bed_destroyed = false;
+    s_bed_missing_checks = 0;
     char message[128];
     std::snprintf(message, sizeof(message), SEC "fWhitelisted your bed at (%d, %d, %d)", bed.x, bed.y, bed.z);
     alert(ctx->jni, message);
@@ -299,7 +360,11 @@ void on_post_living_update(void* raw_event) noexcept {
         s_scan_at.store(0.0);
         scan_for_bed(ctx);
     }
-    if (!s_has_bed) {
+    if (!s_has_bed || s_bed_destroyed) {
+        return;
+    }
+    check_bed(ctx, now);
+    if (s_bed_destroyed) {
         return;
     }
 
@@ -315,6 +380,7 @@ void on_post_living_update(void* raw_event) noexcept {
     bool run_macro = false;
     const double alert_delay = s_alert_frequency.value;
     const bool macro_ready = now - s_last_macro >= s_macro_delay.value;
+    s_nearby_players.clear();
 
     jobject entities = minecraft::world_get_loaded_entity_list(jni, ctx->world);
     const int32_t entity_count = minecraft::java_list_size(jni, entities);
@@ -353,15 +419,24 @@ void on_post_living_update(void* raw_event) noexcept {
                 const bool holds_pearl =
                     held != nullptr && minecraft::item_get_id(jni, held) == kEnderPearlItemId;
 
-                const bool near_bed = s_alerts.value && distance < s_alert_range.value;
+                const bool in_range = distance < s_alert_range.value;
+                const bool near_bed = s_alerts.value && in_range;
                 const bool pearl = s_alert_pearl.value && holds_pearl;
                 const auto last = s_alert_times.find(name);
-                if ((near_bed || pearl) && (last == s_alert_times.end() || now - last->second >= alert_delay)) {
-                    s_alert_times[name] = now;
+                const bool should_alert =
+                    (near_bed || pearl) && (last == s_alert_times.end() || now - last->second >= alert_delay);
+                std::string display;
+                if (should_alert || (in_range && s_hud_players.value)) {
                     jobject component = minecraft::entity_get_display_name(jni, other);
-                    std::string display = component != nullptr
+                    display = component != nullptr
                         ? to_utf8(env, minecraft::chat_component_get_formatted_text(jni, component))
                         : name;
+                }
+                if (in_range && s_hud_players.value) {
+                    s_nearby_players.push_back({display, static_cast<int>(distance) + 1});
+                }
+                if (should_alert) {
+                    s_alert_times[name] = now;
                     if (near_bed) {
                         sound_near_bed = true;
                         alert(jni, display + SEC "r " SEC "fis " +
@@ -380,6 +455,12 @@ void on_post_living_update(void* raw_event) noexcept {
         env->PopLocalFrame(nullptr);
     }
 
+    std::sort(s_nearby_players.begin(), s_nearby_players.end(),
+              [](const NearbyPlayer& a, const NearbyPlayer& b) { return a.distance < b.distance; });
+    if (s_nearby_players.size() > kMaxHudPlayers) {
+        s_nearby_players.resize(kMaxHudPlayers);
+    }
+
     if (play_sound && s_sound.value) {
         play_alert_sound(sound_near_bed ? 1.0f : 0.75f);
     }
@@ -391,7 +472,8 @@ void on_post_living_update(void* raw_event) noexcept {
     }
 }
 
-// "Bed: true | Distance: N" in a screen corner, drawn with the game's font.
+// "Bed: true | Distance: N" in a screen corner, drawn with the game's font, followed by the
+// enemies near the bed (nearest first).
 void on_render_world_2d(void* raw_event) noexcept {
     const auto* ev = static_cast<const events::RenderWorld2DProjEvent*>(raw_event);
     events::GameContext* ctx = ev->ctx;
@@ -399,51 +481,69 @@ void on_render_world_2d(void* raw_event) noexcept {
         return;
     }
     events::JniContext* jni = ctx->jni;
+    JNIEnv* env = jni->env;
     jobject render_manager = minecraft::mc_get_render_manager(jni, ctx->minecraft);
     jobject font_renderer = minecraft::render_manager_get_font_renderer(jni, render_manager);
     if (font_renderer == nullptr) {
         return;
     }
 
+    std::vector<std::string> lines;
     char text[96];
-    if (s_has_bed) {
+    if (s_has_bed && s_bed_destroyed) {
+        std::snprintf(text, sizeof(text), SEC "fBed: " SEC "cdestroyed");
+    } else if (s_has_bed) {
         const char* color = (s_distance <= 107) ? SEC "a" : (s_distance <= 121 ? SEC "e" : SEC "c");
         std::snprintf(text, sizeof(text), SEC "fBed: " SEC "atrue " SEC "7| " SEC "fDistance: %s%d", color,
                       s_distance);
     } else {
         std::snprintf(text, sizeof(text), SEC "fBed: " SEC "cfalse");
     }
-    jstring label = jni->env->NewStringUTF(text);
-    if (label == nullptr) {
-        return;
+    lines.emplace_back(text);
+    if (s_hud_players.value && s_has_bed && !s_bed_destroyed) {
+        for (const NearbyPlayer& player : s_nearby_players) {
+            const char* color = (player.distance <= 10) ? SEC "c" : (player.distance <= 25 ? SEC "6" : SEC "e");
+            lines.push_back(player.display + SEC "r " SEC "7- " + color + std::to_string(player.distance) + "m");
+        }
     }
 
     const float gui_scale = std::max(2.0f, std::floor(ev->viewport_size.y / 360.0f));
     const float scale = s_hud_scale.value * gui_scale;
-    const float width = static_cast<float>(minecraft::font_renderer_get_string_width(jni, font_renderer, label)) * scale;
     const float margin = 3.0f * gui_scale;
+    const float line_height = 10.0f * scale;
     const bool right = (s_hud_corner.value & 1) != 0;
     const bool bottom = s_hud_corner.value >= 2;
-    const float x = right ? ev->viewport_size.x - margin - width : margin;
-    const float y = bottom ? ev->viewport_size.y - margin - 9.0f * scale : margin;
+    const float block_height = line_height * static_cast<float>(lines.size()) - 1.0f * scale;
+    const float top = bottom ? ev->viewport_size.y - margin - block_height : margin;
 
-    glPushMatrix();
-    glTranslatef(x, y, 0.0f);
-    glScalef(scale, scale, 1.0f);
     if (ev->is_hand_pass) {
         minecraft::gl_state_enable_texture_2d(jni);
         minecraft::gl_state_color(jni, 1.0f, 1.0f, 1.0f, 1.0f);
     } else {
         glEnable(GL_TEXTURE_2D);
     }
-    minecraft::font_renderer_draw_string(jni, font_renderer, label, 0.0f, 0.0f, -1, true);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        jstring label = env->NewStringUTF(lines[i].c_str());
+        if (label == nullptr) {
+            env->ExceptionClear();
+            continue;
+        }
+        const float width =
+            static_cast<float>(minecraft::font_renderer_get_string_width(jni, font_renderer, label)) * scale;
+        const float x = right ? ev->viewport_size.x - margin - width : margin;
+        const float y = top + line_height * static_cast<float>(i);
+        glPushMatrix();
+        glTranslatef(x, y, 0.0f);
+        glScalef(scale, scale, 1.0f);
+        minecraft::font_renderer_draw_string(jni, font_renderer, label, 0.0f, 0.0f, -1, true);
+        glPopMatrix();
+        env->DeleteLocalRef(label);
+    }
     if (ev->is_hand_pass) {
         minecraft::gl_state_disable_texture_2d(jni);
     } else {
         glDisable(GL_TEXTURE_2D);
     }
-    glPopMatrix();
-    jni->env->DeleteLocalRef(label);
 }
 
 // Disabling forgets everything, the bed included.
@@ -492,6 +592,7 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_macro_delay.render(gui, renderer);
     gui::widgets::render_section_header(gui, renderer, "HUD");
     s_hud.render(gui, renderer);
+    s_hud_players.render(gui, renderer);
     s_hud_corner.render(gui, renderer);
     s_hud_scale.render(gui, renderer);
 }
@@ -510,6 +611,7 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_macro_command.visit(ar, "macro_command");
     s_macro_delay.visit(ar, "macro_delay");
     s_hud.visit(ar, "hud");
+    s_hud_players.visit(ar, "hud_players");
     s_hud_corner.visit(ar, "hud_corner");
     s_hud_scale.visit(ar, "hud_scale");
 }
@@ -536,7 +638,7 @@ events::Module* get_bed_tracker_module() noexcept {
 }
 
 bool bed_tracker_get_bed(events::GameContext* ctx, minecraft::Vec3i* out_bed) noexcept {
-    if (!s_has_bed || s_world == nullptr ||
+    if (!s_has_bed || s_bed_destroyed || s_world == nullptr ||
         ctx->jni->env->IsSameObject(s_world, ctx->world) == JNI_FALSE) {
         return false;
     }
