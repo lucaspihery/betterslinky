@@ -318,7 +318,7 @@ add_executable(betterslinky_inject
 )
 
 set_target_properties(betterslinky_inject PROPERTIES
-    OUTPUT_NAME "betterslinky-inject"
+    OUTPUT_NAME "BetterSlinky"
 )
 
 target_compile_definitions(betterslinky_inject PRIVATE
