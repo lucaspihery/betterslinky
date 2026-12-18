@@ -23,6 +23,13 @@ constexpr size_t kEquipmentSlotCount = 5;
 constexpr int32_t kMaxParsedEnchants = 25;
 constexpr int32_t kMaxDisplayedEnchants = 4;
 
+// Below these on-screen sizes (in pixels) a part of the tag cannot be made out, so it is not drawn.
+constexpr float kMinTextPixels = 1.0f;        // name text height
+constexpr float kMinItemPixels = 3.0f;        // equipment icon size
+constexpr float kMinEnchantTextPixels = 2.0f; // enchantment label height (drawn at half scale)
+// Highest point of a tag above its anchor, in tag units: items at -32, enchantment labels above them.
+constexpr float kTagTopUnits = 40.0f;
+
 constexpr const char* kHealthFormatOptions[2] = {
     "HP (0-20)",
     "Hearts (0.0-10.0)",
@@ -126,71 +133,133 @@ constexpr ScoreboardNames kScoreboardNames[] = {
 #undef SB
 constexpr jint kBelowNameSlot = 2;
 
+// Method IDs for the server score, each looked up once. Looking them up for every player on every
+// tick cost a lot: each candidate name that does not exist throws a NoSuchMethodError in the JVM.
+// Each ID is looked up on the class of the object the game returns, so the class names never matter.
+struct ScoreboardMethods {
+    const ScoreboardNames* names = nullptr;
+    bool failed = false; // a method was not found: stop trying until the module is turned off
+    jmethodID get_scoreboard = nullptr;
+    jmethodID objective_in_slot = nullptr;
+    jmethodID value_from_objective = nullptr;
+    jmethodID score_points = nullptr;
+    jmethodID objective_label = nullptr;
+};
+ScoreboardMethods s_sb_methods{};
+
+// Looks a method up on `object`'s class, once; false (and gives up for good) when it is missing.
+bool ensure_method(JNIEnv* env, jobject object, const char* const (&method)[2], jmethodID* id) noexcept {
+    if (*id != nullptr) {
+        return true;
+    }
+    jclass cls = env->GetObjectClass(object);
+    *id = (cls != nullptr) ? env->GetMethodID(cls, method[0], method[1]) : nullptr;
+    if (cls != nullptr) {
+        env->DeleteLocalRef(cls);
+    }
+    if (*id == nullptr) {
+        env->ExceptionClear();
+        s_sb_methods.failed = true;
+        return false;
+    }
+    return true;
+}
+
+// The scoreboard and its below-name objective, read once per tick instead of once per player.
+// Both are local refs in the caller's frame; false when the server shows nothing under names.
+bool below_name_objective(JNIEnv* env, jobject world, jobject* out_scoreboard, jobject* out_objective) noexcept {
+    ScoreboardMethods& m = s_sb_methods;
+    if (m.failed) {
+        return false;
+    }
+    if (m.names == nullptr) {
+        jclass world_cls = env->GetObjectClass(world);
+        for (const ScoreboardNames& candidate : kScoreboardNames) {
+            m.get_scoreboard = env->GetMethodID(world_cls, candidate.world_scoreboard[0],
+                                                candidate.world_scoreboard[1]);
+            if (m.get_scoreboard != nullptr) {
+                m.names = &candidate;
+                break;
+            }
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(world_cls);
+        if (m.names == nullptr) {
+            m.failed = true;
+            return false;
+        }
+    }
+    jobject scoreboard = env->CallObjectMethod(world, m.get_scoreboard);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        return false;
+    }
+    if (scoreboard == nullptr ||
+        !ensure_method(env, scoreboard, m.names->objective_in_slot, &m.objective_in_slot) ||
+        !ensure_method(env, scoreboard, m.names->value_from_objective, &m.value_from_objective)) {
+        return false;
+    }
+    jobject objective = env->CallObjectMethod(scoreboard, m.objective_in_slot, kBelowNameSlot);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        return false;
+    }
+    if (objective == nullptr || !ensure_method(env, objective, m.names->objective_label, &m.objective_label)) {
+        return false;
+    }
+    *out_scoreboard = scoreboard;
+    *out_objective = objective;
+    return true;
+}
+
+// Reads the objective's label once per tick into `out`; false on failure.
+bool read_objective_label(JNIEnv* env, jobject objective, char* out, size_t out_size) noexcept {
+    auto label = static_cast<jstring>(env->CallObjectMethod(objective, s_sb_methods.objective_label));
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        return false;
+    }
+    const char* chars = (label != nullptr) ? env->GetStringUTFChars(label, nullptr) : nullptr;
+    std::snprintf(out, out_size, "%s", chars != nullptr ? chars : "");
+    if (chars != nullptr) {
+        env->ReleaseStringUTFChars(label, chars);
+    }
+    if (label != nullptr) {
+        env->DeleteLocalRef(label);
+    }
+    return true;
+}
+
 // Writes "<points> <label>" for `player` into `out`; false when the server shows nothing there.
-bool read_server_score(events::JniContext* jni, jobject world, jobject player, char* out, size_t out_size) noexcept {
+bool read_server_score(events::JniContext* jni, jobject scoreboard, jobject objective, const char* label,
+                       jobject player, char* out, size_t out_size) noexcept {
     JNIEnv* env = jni->env;
-    if (env->PushLocalFrame(32) != 0) {
+    ScoreboardMethods& m = s_sb_methods;
+    jstring name = minecraft::entity_get_name(jni, player);
+    if (name == nullptr || env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        return false;
+    }
+    jobject score = env->CallObjectMethod(scoreboard, m.value_from_objective, name, objective);
+    env->DeleteLocalRef(name);
+    if (env->ExceptionCheck() != JNI_FALSE) {
+        env->ExceptionClear();
+        return false;
+    }
+    if (score == nullptr) {
         return false;
     }
     bool found = false;
-    [&]() noexcept {
-        const auto method_of = [env](jobject object, const char* const (&method)[2]) noexcept {
-            jmethodID id = env->GetMethodID(env->GetObjectClass(object), method[0], method[1]);
-            if (id == nullptr) {
-                env->ExceptionClear();
-            }
-            return id;
-        };
-
-        const ScoreboardNames* names = nullptr;
-        jmethodID get_scoreboard = nullptr;
-        for (const ScoreboardNames& candidate : kScoreboardNames) {
-            get_scoreboard = method_of(world, candidate.world_scoreboard);
-            if (get_scoreboard != nullptr) {
-                names = &candidate;
-                break;
-            }
+    if (ensure_method(env, score, m.names->score_points, &m.score_points)) {
+        const jint points = env->CallIntMethod(score, m.score_points);
+        if (env->ExceptionCheck() != JNI_FALSE) {
+            env->ExceptionClear();
+        } else {
+            std::snprintf(out, out_size, "%d %s", static_cast<int>(points), label);
+            found = true;
         }
-        if (names == nullptr) {
-            return;
-        }
-        jobject scoreboard = env->CallObjectMethod(world, get_scoreboard);
-        if (scoreboard == nullptr) {
-            return;
-        }
-        jmethodID in_slot = method_of(scoreboard, names->objective_in_slot);
-        jmethodID value_of = method_of(scoreboard, names->value_from_objective);
-        if (in_slot == nullptr || value_of == nullptr) {
-            return;
-        }
-        jobject objective = env->CallObjectMethod(scoreboard, in_slot, kBelowNameSlot);
-        if (objective == nullptr) {
-            return;
-        }
-        jstring name = minecraft::entity_get_name(jni, player);
-        jobject score = env->CallObjectMethod(scoreboard, value_of, name, objective);
-        if (env->ExceptionCheck() != JNI_FALSE || score == nullptr) {
-            return;
-        }
-        jmethodID points_of = method_of(score, names->score_points);
-        jmethodID label_of = method_of(objective, names->objective_label);
-        if (points_of == nullptr || label_of == nullptr) {
-            return;
-        }
-        const jint points = env->CallIntMethod(score, points_of);
-        auto label = static_cast<jstring>(env->CallObjectMethod(objective, label_of));
-        const char* chars = (label != nullptr) ? env->GetStringUTFChars(label, nullptr) : nullptr;
-        std::snprintf(out, out_size, "%d %s", static_cast<int>(points), chars != nullptr ? chars : "");
-        if (chars != nullptr) {
-            env->ReleaseStringUTFChars(label, chars);
-        }
-        found = true;
-    }();
-    if (env->ExceptionCheck() != JNI_FALSE) {
-        env->ExceptionClear();
-        found = false;
     }
-    env->PopLocalFrame(nullptr);
+    env->DeleteLocalRef(score);
     return found;
 }
 
@@ -246,6 +315,7 @@ void on_module_state_changed(void* raw_event) noexcept {
     if (!ev->enabled && ev->module == get_name_tags_module()) {
         events::JniContext* jni = (ev->ctx != nullptr) ? ev->ctx->jni : nullptr;
         clear_cached_nametags(jni);
+        s_sb_methods = ScoreboardMethods{};
         if (s_render_item != nullptr && jni != nullptr && jni->env != nullptr) {
             jni->env->DeleteGlobalRef(s_render_item);
             s_render_item = nullptr;
@@ -289,14 +359,34 @@ void on_render_world_2d(void* raw_event) noexcept {
                 continue;
             }
 
-            glPushMatrix();
-            glTranslatef(screen.x, screen.y, inv_w_half * 100.0f);
-
             const float raw_dist_scale = inv_w_half * 10.0f;
             const float dist_scale = s_distance_scaling.value
                 ? std::fmax(raw_dist_scale, 1.0f)
                 : raw_dist_scale;
             const float final_scale = s_scale.value * fov_factor * dist_scale;
+
+            // Text smaller than a pixel: nothing to see, skip the whole tag.
+            if (final_scale * 8.0f < kMinTextPixels) {
+                continue;
+            }
+
+            // Off screen: the projection only rejects what is behind the camera, so tags beside the
+            // view were still drawn in full (text, items, enchantments) every frame.
+            const float half_w = static_cast<float>(
+                std::max(entry.tag_width / 2 + 4, entry.equipped_count * 8 + 2)) * final_scale;
+            const float top = kTagTopUnits * final_scale;
+            if (screen.x + half_w < 0.0f || screen.x - half_w > ev->viewport_size.x ||
+                screen.y + 2.0f * final_scale < 0.0f || screen.y - top > ev->viewport_size.y) {
+                continue;
+            }
+
+            // Items and enchantment labels too small to make out are not drawn: they are the costly part.
+            const bool draw_items = s_show_equipment.value && final_scale * 16.0f >= kMinItemPixels;
+            const bool draw_enchants = draw_items && s_show_enchants.value &&
+                final_scale * 4.0f >= kMinEnchantTextPixels;
+
+            glPushMatrix();
+            glTranslatef(screen.x, screen.y, inv_w_half * 100.0f);
             glScalef(final_scale, final_scale, final_scale);
 
             const float left_x = static_cast<float>(static_cast<double>(-entry.tag_width) * 0.5 - 2.0);
@@ -341,7 +431,7 @@ void on_render_world_2d(void* raw_event) noexcept {
                 static_cast<int32_t>(0xFFFFFFFFu),
                 s_text_shadow.value);
 
-            if (s_show_equipment.value) {
+            if (draw_items) {
                 if (ev->is_hand_pass) {
                     minecraft::gl_state_enable_depth(ctx->jni);
                 } else {
@@ -382,7 +472,7 @@ void on_render_world_2d(void* raw_event) noexcept {
                 glColor3f(1.0f, 1.0f, 1.0f);
                 glScalef(0.5f, 0.5f, 0.5f);
 
-                if (s_show_enchants.value) {
+                if (draw_enchants) {
                     int32_t base_x = -(entry.equipped_count * 8);
                     for (size_t s = 0; s < kEquipmentSlotCount; ++s) {
                         const EquipmentSlotCache& slot = entry.slots[s];
@@ -458,6 +548,14 @@ void on_post_living_update(void* raw_event) noexcept {
         return;
     }
 
+    // The server's below-name score: scoreboard, objective and label are the same for every player.
+    jobject scoreboard = nullptr;
+    jobject objective = nullptr;
+    char score_label[40]{};
+    const bool score_shown = s_show_server_score.value &&
+        below_name_objective(env, ctx->world, &scoreboard, &objective) &&
+        read_objective_label(env, objective, score_label, sizeof(score_label));
+
     char text_buf[192]{};
     char ench_buf[8]{};
     EnchantEntry temp_enchants[kMaxParsedEnchants]{};
@@ -490,8 +588,9 @@ void on_post_living_update(void* raw_event) noexcept {
         }
 
         char server_score[48]{};
-        const bool has_server_score = s_show_server_score.value &&
-            read_server_score(ctx->jni, ctx->world, entity, server_score, sizeof(server_score));
+        const bool has_server_score = score_shown &&
+            read_server_score(ctx->jni, scoreboard, objective, score_label, entity, server_score,
+                              sizeof(server_score));
 
         jstring base_jstr = nullptr;
         bool need_custom_string = true;
@@ -622,7 +721,7 @@ void on_post_living_update(void* raw_event) noexcept {
             }
         }
 
-        if (s_show_enchants.value) {
+        if (s_show_equipment.value && s_show_enchants.value) {
             for (size_t s = 0; s < kEquipmentSlotCount; ++s) {
                 jobject stack = minecraft::player_get_equipment_in_slot(
                     ctx->jni, entity, static_cast<int32_t>(s));
