@@ -563,7 +563,7 @@ static void countdown_before_exit() {
     LeaveCriticalSection(&g_out);
     for (int s = CLOSE_DELAY_SEC; s > 0; --s) {
         EnterCriticalSection(&g_out);
-        printf("\rClosing in %d s... ", s);
+        printf("\rClosing in %s%d%s s... ", g_color ? COL_BOLD COL_ACCENT : "", s, g_color ? COL_RESET : "");
         fflush(stdout);
         LeaveCriticalSection(&g_out);
         Sleep(1000);
@@ -600,7 +600,7 @@ static int run(int argc, wchar_t** argv) {
 
     // Title centred over the dog (2-column indent + 40 pixels wide).
     {
-        static const char TITLE[] = "BetterSlinky v" VERSION;
+        static const char TITLE[] = "BetterSlinky";
         const int width = 2 + (int)strlen(DOG[0]);
         const int pad   = (width - (int)(sizeof(TITLE) - 1)) / 2;
         printf("\n%*s%s%s%s\n\n", pad > 0 ? pad : 0, "",
