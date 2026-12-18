@@ -26,9 +26,24 @@ constexpr int32_t kMaxDisplayedEnchants = 4;
 // Below these on-screen sizes (in pixels) a part of the tag cannot be made out, so it is not drawn.
 constexpr float kMinTextPixels = 1.0f;        // name text height
 constexpr float kMinItemPixels = 3.0f;        // equipment icon size
-constexpr float kMinEnchantTextPixels = 2.0f; // enchantment label height (drawn at half scale)
+constexpr float kMinEnchantTextPixels = 2.0f; // enchantment label height
+// Enchantment labels: drawn above each item, at this scale, one line every kEnchantLineUnits.
+constexpr float kEnchantScale = 0.75f;
+constexpr float kEnchantLineUnits = 7.0f;
 // Highest point of a tag above its anchor, in tag units: items at -32, enchantment labels above them.
-constexpr float kTagTopUnits = 40.0f;
+constexpr float kTagTopUnits = 32.0f + kEnchantLineUnits * kMaxDisplayedEnchants + 2.0f;
+
+// Protection-type enchantments (Protection, Fire, Blast, Projectile), shown in a colour by level.
+bool is_protection_enchant(int16_t id) noexcept {
+    return id >= 0 && id <= 4 && id != 2; // 2 is Feather Falling
+}
+
+int32_t protection_level_color(int32_t level) noexcept {
+    if (level >= 4) return static_cast<int32_t>(0xFF55FFFFu); // aqua
+    if (level == 3) return static_cast<int32_t>(0xFF55FF55u); // green
+    if (level == 2) return static_cast<int32_t>(0xFFFFFF55u); // yellow
+    return static_cast<int32_t>(0xFFFF5555u);                 // red
+}
 
 constexpr const char* kHealthFormatOptions[2] = {
     "HP (0-20)",
@@ -62,7 +77,9 @@ struct EnchantEntry {
 
 struct EquipmentSlotCache {
     bool has_item = false;
-    uint8_t pad[3]{};
+    uint8_t protection_label = 0; // 1 + index of the protection label in enchant_labels, 0 if none
+    uint8_t protection_level = 0;
+    uint8_t pad = 0;
     int32_t enchant_count = 0;
     jstring* enchant_labels = nullptr;
 };
@@ -289,6 +306,7 @@ void clear_cached_nametags(events::JniContext* jni) noexcept {
                     slot.enchant_labels = nullptr;
                 }
                 slot.enchant_count = 0;
+                slot.protection_label = 0;
             }
         }
     }
@@ -383,7 +401,7 @@ void on_render_world_2d(void* raw_event) noexcept {
             // Items and enchantment labels too small to make out are not drawn: they are the costly part.
             const bool draw_items = s_show_equipment.value && final_scale * 16.0f >= kMinItemPixels;
             const bool draw_enchants = draw_items && s_show_enchants.value &&
-                final_scale * 4.0f >= kMinEnchantTextPixels;
+                final_scale * 8.0f * kEnchantScale >= kMinEnchantTextPixels;
 
             glPushMatrix();
             glTranslatef(screen.x, screen.y, inv_w_half * 100.0f);
@@ -470,9 +488,18 @@ void on_render_world_2d(void* raw_event) noexcept {
                 }
 
                 glColor3f(1.0f, 1.0f, 1.0f);
-                glScalef(0.5f, 0.5f, 0.5f);
 
+                // Labels stacked above each item (they used to sit on top of the icon, at half
+                // scale), on a dark backing, with the protection level coloured by its level.
                 if (draw_enchants) {
+                    // No depth test: the backing and its text share one depth and sit above the items.
+                    if (ev->is_hand_pass) {
+                        minecraft::gl_state_disable_depth(ctx->jni);
+                    } else {
+                        glDisable(GL_DEPTH_TEST);
+                    }
+                    glScalef(kEnchantScale, kEnchantScale, 1.0f);
+                    const float inv = 1.0f / kEnchantScale;
                     int32_t base_x = -(entry.equipped_count * 8);
                     for (size_t s = 0; s < kEquipmentSlotCount; ++s) {
                         const EquipmentSlotCache& slot = entry.slots[s];
@@ -480,18 +507,42 @@ void on_render_world_2d(void* raw_event) noexcept {
                             continue;
                         }
                         if (slot.enchant_labels != nullptr && slot.enchant_count > 0) {
-                            const float ench_x = static_cast<float>(base_x * 2);
-                            int32_t ench_y = -64;
+                            const float x = static_cast<float>(base_x) * inv;
+                            const float bottom = -33.0f * inv;
+                            const float line = kEnchantLineUnits * inv;
+                            const float top = bottom - line * static_cast<float>(slot.enchant_count);
+
+                            if (ev->is_hand_pass) {
+                                minecraft::gl_state_disable_texture_2d(ctx->jni);
+                                minecraft::gl_state_color(ctx->jni, 0.0f, 0.0f, 0.0f, 0.55f);
+                            } else {
+                                glDisable(GL_TEXTURE_2D);
+                                glColor4f(0.0f, 0.0f, 0.0f, 0.55f);
+                            }
+                            const float right = x + 16.0f * inv;
+                            glBegin(GL_TRIANGLE_STRIP);
+                            glVertex2f(x, bottom);
+                            glVertex2f(right, bottom);
+                            glVertex2f(x, top - 1.0f);
+                            glVertex2f(right, top - 1.0f);
+                            glEnd();
+                            if (ev->is_hand_pass) {
+                                minecraft::gl_state_enable_texture_2d(ctx->jni);
+                                minecraft::gl_state_color(ctx->jni, 1.0f, 1.0f, 1.0f, 1.0f);
+                            } else {
+                                glEnable(GL_TEXTURE_2D);
+                                glColor3f(1.0f, 1.0f, 1.0f);
+                            }
+
+                            float y = top;
                             for (int32_t k = 0; k < slot.enchant_count; ++k) {
+                                const bool is_prot = slot.protection_label == k + 1;
+                                const int32_t color = is_prot
+                                    ? protection_level_color(slot.protection_level)
+                                    : static_cast<int32_t>(0xFFDDDDDDu);
                                 minecraft::font_renderer_draw_string(
-                                    ctx->jni,
-                                    font_renderer,
-                                    slot.enchant_labels[k],
-                                    ench_x,
-                                    static_cast<float>(ench_y),
-                                    static_cast<int32_t>(0xFFFFFFFFu),
-                                    true);
-                                ench_y += 8;
+                                    ctx->jni, font_renderer, slot.enchant_labels[k], x + 1.0f, y, color, true);
+                                y += line;
                             }
                         }
                         base_x += 16;
@@ -716,6 +767,8 @@ void on_post_living_update(void* raw_event) noexcept {
             dst.slots[s].has_item = (stack != nullptr);
             dst.slots[s].enchant_count = 0;
             dst.slots[s].enchant_labels = nullptr;
+            dst.slots[s].protection_label = 0;
+            dst.slots[s].protection_level = 0;
             if (stack != nullptr) {
                 ++dst.equipped_count;
             }
@@ -784,6 +837,10 @@ void on_post_living_update(void* raw_event) noexcept {
                     }
                     labels[e] = global_lbl;
                     ++dst.slots[s].enchant_count;
+                    if (dst.slots[s].protection_label == 0 && is_protection_enchant(temp_enchants[e].id)) {
+                        dst.slots[s].protection_label = static_cast<uint8_t>(e + 1);
+                        dst.slots[s].protection_level = static_cast<uint8_t>(temp_enchants[e].level);
+                    }
                 }
                 if (alloc_failed) {
                     break;
