@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <thread>
 
 #include "bytecode/jvmti_installer.hpp"
 #include "commands/command_manager.hpp"
@@ -21,6 +22,8 @@
 namespace slinky::core {
 
 namespace {
+
+constexpr uint32_t kLockSpinsBeforeYield = 64;
 
 // EnumWindows callback matching sub_180028B50
 BOOL CALLBACK enum_process_window_cb(HWND hwnd, LPARAM lparam) noexcept {
@@ -46,8 +49,14 @@ ClientRuntime& runtime() noexcept {
 
 void acquire_packet_lock() noexcept {
     ClientRuntime& rt = runtime();
-    while (rt.packet_spinlock.test_and_set(std::memory_order_acquire)) {
-        _mm_pause();
+    // Spin briefly, then yield: if the holder was preempted, pure spinning would burn the rest of
+    // this thread's time slice (up to ~15 ms on Windows) and show up as a frame hitch.
+    for (uint32_t spins = 0; rt.packet_spinlock.test_and_set(std::memory_order_acquire); ++spins) {
+        if (spins < kLockSpinsBeforeYield) {
+            _mm_pause();
+        } else {
+            std::this_thread::yield();
+        }
     }
 }
 
