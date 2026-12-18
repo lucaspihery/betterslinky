@@ -103,6 +103,10 @@ public static class ReflectiveInjector
     [DllImport("kernel32", CharSet = CharSet.Ansi)]
     static extern IntPtr GetModuleHandleA(string name);
 
+    [DllImport("kernel32", SetLastError = true)]
+    static extern IntPtr CreateRemoteThread(IntPtr hProc, IntPtr attr, uint stackSize,
+        IntPtr startAddr, IntPtr param, uint flags, out IntPtr threadId);
+
     // NtCreateThreadEx delegate for stealth thread creation
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     delegate int NtCreateThreadExDelegate(
