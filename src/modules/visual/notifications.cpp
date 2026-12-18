@@ -4,6 +4,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "config/settings.hpp"
 #include "gui/gui_internal.hpp"
@@ -39,6 +43,7 @@ enum ToastKind : int32_t {
     kToastError    = 2,
     kToastEnabled  = 3,
     kToastDisabled = 4,
+    kToastAlert    = 5, // alerts posted by modules (Bed Tracker)
 };
 
 constexpr const char* kPositionOptions[4] = {"Top left", "Top right", "Bottom left", "Bottom right"};
@@ -70,6 +75,10 @@ uint32_t s_pending_disabled_count = 0;         // dword_1803191D0
 size_t s_toast_count = 0;                      // qword_1803191D8
 ToastEntry s_toasts[kMaxToasts]{};             // unk_1803191E0
 size_t s_toast_head = 0;                       // qword_180319640
+
+// Toasts posted by other modules, possibly from another thread; moved into the ring each frame.
+std::mutex s_posted_mutex;
+std::vector<std::pair<int32_t, std::string>> s_posted;
 
 ToastEntry& push_toast_slot(int32_t kind) noexcept {
     const size_t slot = (s_toast_head + s_toast_count) % kMaxToasts;
@@ -148,6 +157,15 @@ void on_gui_frame_poll(void* raw_event) noexcept {
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(s_posted_mutex);
+        for (const auto& [kind, text] : s_posted) {
+            ToastEntry& toast = push_toast_slot(kind);
+            std::snprintf(toast.text, kToastTextMaxChars, "%s", text.c_str());
+        }
+        s_posted.clear();
+    }
+
     while (s_toast_count > 0 && s_toasts[s_toast_head % kMaxToasts].elapsed > kToastLifetime) {
         ++s_toast_head;
         --s_toast_count;
@@ -207,6 +225,7 @@ ToastStyle toast_style(int32_t kind) noexcept {
         case kToastError:    return {"ERROR", gui::detail::color_danger()};
         case kToastEnabled:  return {"ON", accent};
         case kToastDisabled: return {"OFF", gui::detail::color_text_muted()};
+        case kToastAlert:    return {"ALERT", gui::detail::color_danger()};
         case kToastInfo:
         default:             return {"INFO", accent};
     }
@@ -392,6 +411,30 @@ events::Module create_module() noexcept {
 } // namespace
 
 // Matches sub_180056760
+bool post_notification(NotificationKind kind, const char* text) noexcept {
+    if (text == nullptr || !get_notifications_module()->enabled ||
+        (s_hide_ingame.value && !get_gui_module()->enabled)) {
+        return false;
+    }
+    int32_t toast_kind = kToastInfo;
+    switch (kind) {
+        case NotificationKind::Success: toast_kind = kToastSuccess; break;
+        case NotificationKind::Error:   toast_kind = kToastError; break;
+        case NotificationKind::Alert:   toast_kind = kToastAlert; break;
+        case NotificationKind::Info:
+        default:                        toast_kind = kToastInfo; break;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(s_posted_mutex);
+        if (s_posted.size() < kMaxToasts) {
+            s_posted.emplace_back(toast_kind, text);
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 void notifications_reset_welcome_toast() noexcept {
     s_welcome_shown.exchange(0, std::memory_order_acq_rel);
 }

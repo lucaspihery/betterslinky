@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <vector>
 #include <glad/glad.h>
 
@@ -13,6 +15,7 @@
 #include "minecraft/game_helpers.hpp"
 #include "minecraft/mc_wrappers.hpp"
 #include "modules/utility/bed_tracker.hpp"
+#include "modules/visual/notifications.hpp"
 #include "modules/world/bed_defender_patterns.hpp"
 #include "util/math.hpp"
 #include "util/random.hpp"
@@ -135,9 +138,18 @@ void release_sneak(events::GameContext* ctx) noexcept {
     s_sneaking = false;
 }
 
+constexpr const char* kDefenseComplete = "Defense complete.";
+
 void stop(events::GameContext* ctx, const char* reason) noexcept {
     if (reason != nullptr) {
-        minecraft::print_client_chat(ctx->jni, "\xC2\xA7" "b[Bed Defender] \xC2\xA7" "f%s", reason);
+        // A Betterslinky notification, or a chat line when notifications are off or hidden.
+        char text[128];
+        std::snprintf(text, sizeof(text), "Bed Defender: %s", reason);
+        const NotificationKind kind =
+            std::strcmp(reason, kDefenseComplete) == 0 ? NotificationKind::Success : NotificationKind::Error;
+        if (!post_notification(kind, text)) {
+            minecraft::print_client_chat(ctx->jni, "\xC2\xA7" "b[Bed Defender] \xC2\xA7" "f%s", reason);
+        }
     }
     s_armed = false;
     s_spoof = false;
@@ -335,7 +347,7 @@ void on_post_living_update(void* raw_event) noexcept {
         ++s_step;
     }
     if (s_step >= pattern.steps.size()) {
-        stop(ctx, "Defense complete.");
+        stop(ctx, kDefenseComplete);
         return;
     }
     const bed_defender::Step& step = pattern.steps[s_step];
