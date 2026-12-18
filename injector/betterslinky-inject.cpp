@@ -124,17 +124,41 @@ static bool dog_rgb(char c, int* r, int* g, int* b) {
     }
 }
 
-static void print_dog() {
-    if (!g_color) return;
-    UINT old_cp = GetConsoleOutputCP();
-    SetConsoleOutputCP(CP_UTF8);
-    const int rows = (int)(sizeof(DOG) / sizeof(DOG[0]));
-    for (int y = 0; y + 1 < rows; y += 2) {
-        fputs("  ", stdout);
+// Walk cycle: the tail (rows 4-7, columns 0-4) and the legs (rows 11-14)
+// are swapped in over DOG for each frame.
+static const char* const DOG_TAIL[2][4] = {
+    { "..KK.", ".KBK.", ".KBK.", "..KBK" },   // up
+    { ".....", "KKK..", "KBBK.", ".KKBK" },   // wagging
+};
+static const char* const DOG_LEGS[3][4] = {
+    {   "....KBBKKKKKKKKKKKKKKBBK............",   // standing
+        "....KBBK............KBBK............",
+        "...KBBBK...........KBBBK............",
+        "...KKKKK...........KKKKK............" },
+    {   "....KBBKKKKKKKKKKKKKKBBK............",   // stride
+        "...KBBK..............KBBK...........",
+        "..KBBBK...............KBBBK.........",
+        "..KKKKK...............KKKKK........." },
+    {   "....KBBKKKKKKKKKKKKKKBBK............",   // legs crossing
+        ".....KBBK..........KBBK.............",
+        "....KBBBK.........KBBBK.............",
+        "....KKKKK.........KKKKK............." },
+};
+#define DOG_ROWS ((int)(sizeof(DOG) / sizeof(DOG[0])))
+
+static char dog_px(int y, int x, int tail, int legs) {
+    if (y >= 4 && y <= 7 && x < 5) return DOG_TAIL[tail][y - 4][x];
+    if (y >= 11 && y <= 14)        return DOG_LEGS[legs][y - 11][x];
+    return DOG[y][x];
+}
+
+static void draw_dog_frame(int offset, int tail, int legs) {
+    for (int y = 0; y + 1 < DOG_ROWS; y += 2) {
+        printf("%*s", 2 + offset, "");
         for (int x = 0; DOG[y][x]; ++x) {
             int tr, tg, tb, br, bg, bb;
-            bool top = dog_rgb(DOG[y][x], &tr, &tg, &tb);
-            bool bot = dog_rgb(DOG[y + 1][x], &br, &bg, &bb);
+            bool top = dog_rgb(dog_px(y, x, tail, legs), &tr, &tg, &tb);
+            bool bot = dog_rgb(dog_px(y + 1, x, tail, legs), &br, &bg, &bb);
             if (top && bot)
                 printf("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm\xE2\x96\x80" COL_RESET, tr, tg, tb, br, bg, bb);
             else if (top)
@@ -145,6 +169,40 @@ static void print_dog() {
                 putchar(' ');
         }
         putchar('\n');
+    }
+    fflush(stdout);
+}
+
+// The dog trots a few columns to the right, then stops and wags its tail.
+// With --no-anim it is drawn once, standing still.
+#define DOG_WALK_STEPS  24
+#define DOG_WAG_STEPS   6
+#define DOG_FRAME_MS    90
+
+static void print_dog() {
+    if (!g_color) return;
+    UINT old_cp = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    const int lines = DOG_ROWS / 2;
+    if (g_anim) {
+        static const int CYCLE_LEGS[4] = { 0, 1, 0, 2 };
+        fputs("\x1b[?25l", stdout);   // hide the cursor while animating
+        int step = 0;
+        for (; step < DOG_WALK_STEPS; ++step) {
+            if (step) printf("\x1b[%dA", lines);
+            draw_dog_frame(step, step & 1, CYCLE_LEGS[step & 3]);
+            Sleep(DOG_FRAME_MS);
+        }
+        for (int i = 0; i < DOG_WAG_STEPS; ++i) {
+            printf("\x1b[%dA", lines);
+            draw_dog_frame(step, i & 1, 0);
+            Sleep(DOG_FRAME_MS * 2);
+        }
+        printf("\x1b[%dA", lines);
+        draw_dog_frame(step, 0, 0);
+        fputs("\x1b[?25h", stdout);
+    } else {
+        draw_dog_frame(0, 0, 0);
     }
     putchar('\n');
     fflush(stdout);
