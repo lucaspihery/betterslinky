@@ -10,6 +10,19 @@ It downloads `libslinky.dll` from the latest GitHub release **directly into
 memory** and manually maps it into the running Minecraft process — no file is
 ever written to disk and the DLL is invisible to module-list scans.
 
+### Stealth features
+
+- **Random base shift** — the mapped image is offset by a random number of pages
+  within its allocation, so the base address is never page-aligned to the alloc
+- **Per-section page protections** — `.text` gets RX, `.rdata` gets R, `.data`
+  gets RW (instead of leaving everything RWX)
+- **Import string scrubbing** — module and function name strings are zeroed after
+  IAT resolution, along with the import/reloc/debug data-directory entries
+- **PE header erasure** — the first `SizeOfHeaders` bytes are zeroed after
+  DllMain returns, removing the MZ/PE signature from memory
+- **Hidden thread** — uses `NtCreateThreadEx` with
+  `THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER` instead of `CreateRemoteThread`
+
 ## What has to be published for the command to work
 
 The command points at release assets, so the repo needs a **published release**

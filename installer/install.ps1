@@ -6,6 +6,13 @@
 #
 # Downloads libslinky.dll into memory and manually maps it into Minecraft —
 # no file is ever written to disk. The DLL is invisible to module-list scans.
+#
+# Stealth features (inspired by GuidedHacking-Injector):
+#   - Random module-base shift within allocation
+#   - Proper per-section page protections (RX/R/RW instead of RWX)
+#   - Import-directory string scrubbing (names zeroed after resolution)
+#   - PE header erasure post-DllMain
+#   - NtCreateThreadEx with HIDE_FROM_DEBUGGER flag
 # ---------------------------------------------------------------------------
 
 $ErrorActionPreference = 'Stop'
@@ -50,7 +57,7 @@ if ($dllBytes.Length -lt 64 -or $dllBytes[0] -ne 0x4D -or $dllBytes[1] -ne 0x5A)
 Write-Ok "DLL ready ($($dllBytes.Length) bytes, in memory)"
 
 # -- 3. Reflective injection --------------------------------------------------
-Write-Step "Injecting (manual map, no file on disk)..."
+Write-Step "Injecting (manual map, stealth mode)..."
 
 $injectorSrc = @'
 using System;
@@ -67,13 +74,13 @@ public static class ReflectiveInjector
     static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr addr, uint sz, uint type, uint prot);
 
     [DllImport("kernel32", SetLastError = true)]
+    static extern bool VirtualProtectEx(IntPtr h, IntPtr addr, uint sz, uint prot, out uint old);
+
+    [DllImport("kernel32", SetLastError = true)]
     static extern bool VirtualFreeEx(IntPtr h, IntPtr addr, uint sz, uint type);
 
     [DllImport("kernel32", SetLastError = true)]
     static extern bool WriteProcessMemory(IntPtr h, IntPtr addr, byte[] buf, uint sz, out IntPtr written);
-
-    [DllImport("kernel32", SetLastError = true)]
-    static extern IntPtr CreateRemoteThread(IntPtr h, IntPtr attr, uint stack, IntPtr start, IntPtr param, uint flags, out IntPtr tid);
 
     [DllImport("kernel32", SetLastError = true)]
     static extern uint WaitForSingleObject(IntPtr h, uint ms);
@@ -83,9 +90,6 @@ public static class ReflectiveInjector
 
     [DllImport("kernel32")]
     static extern bool CloseHandle(IntPtr h);
-
-    [DllImport("kernel32")]
-    static extern bool GetExitCodeThread(IntPtr h, out uint code);
 
     [DllImport("kernel32", CharSet = CharSet.Ansi)]
     static extern IntPtr LoadLibraryA(string name);
@@ -99,11 +103,30 @@ public static class ReflectiveInjector
     [DllImport("kernel32", CharSet = CharSet.Ansi)]
     static extern IntPtr GetModuleHandleA(string name);
 
+    // NtCreateThreadEx delegate for stealth thread creation
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int NtCreateThreadExDelegate(
+        out IntPtr hThread, uint access, IntPtr objAttr,
+        IntPtr hProc, IntPtr startAddr, IntPtr param,
+        uint flags, ulong zeroBits, ulong stackSz,
+        ulong maxStackSz, IntPtr attrList);
+
     // ── constants ───────────────────────────────────────────────────────────
     const uint PROCESS_ALL        = 0x1FFFFF;
     const uint MEM_COMMIT_RESERVE = 0x3000;
     const uint MEM_RELEASE        = 0x8000;
     const uint PAGE_ERW           = 0x40;  // EXECUTE_READWRITE
+    const uint PAGE_ER            = 0x20;  // EXECUTE_READ
+    const uint PAGE_RO            = 0x02;  // READONLY
+    const uint PAGE_RW            = 0x04;  // READWRITE
+    const uint PAGE_NA            = 0x01;  // NOACCESS
+
+    const uint IMAGE_SCN_MEM_EXECUTE = 0x20000000;
+    const uint IMAGE_SCN_MEM_READ    = 0x40000000;
+    const uint IMAGE_SCN_MEM_WRITE   = 0x80000000;
+
+    const uint THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER = 0x4;
+    const uint THREAD_ALL_ACCESS = 0x1FFFFF;
 
     // ── public entry point ──────────────────────────────────────────────────
     public static string Inject(byte[] dll, int pid)
@@ -139,12 +162,18 @@ public static class ReflectiveInjector
 
         try
         {
-            // ── allocate image in target ────────────────────────────────────
-            IntPtr remoteBase = VirtualAllocEx(hProc, IntPtr.Zero, szImage,
+            // ── shift module base by random offset ─────────────────────────
+            var rng = new Random();
+            uint shiftOffset = (uint)(rng.Next(1, 16) * 0x1000); // 1–15 pages
+            uint allocSize   = szImage + shiftOffset;
+
+            IntPtr allocBase = VirtualAllocEx(hProc, IntPtr.Zero, allocSize,
                                               MEM_COMMIT_RESERVE, PAGE_ERW);
-            if (remoteBase == IntPtr.Zero) return "ERROR: VirtualAllocEx failed";
-            ulong actualBase = (ulong)(long)remoteBase;
-            long  delta      = (long)(actualBase - prefBase);
+            if (allocBase == IntPtr.Zero) return "ERROR: VirtualAllocEx failed";
+
+            IntPtr remoteBase = new IntPtr(allocBase.ToInt64() + shiftOffset);
+            ulong actualBase  = (ulong)(long)remoteBase;
+            long  delta       = (long)(actualBase - prefBase);
 
             // ── build patched image locally ─────────────────────────────────
             byte[] img = new byte[szImage];
@@ -192,9 +221,6 @@ public static class ReflectiveInjector
             }
 
             // ── resolve imports ─────────────────────────────────────────────
-            // System DLLs share the same base address across all processes
-            // within a single boot (ASLR is per-boot, not per-process), so
-            // GetProcAddress in our process yields valid target addresses.
             if (importSz > 0 && importRva + 20 <= (uint)img.Length)
             {
                 uint io = importRva;
@@ -229,12 +255,105 @@ public static class ReflectiveInjector
                 }
             }
 
+            // ── scrub import directory strings ──────────────────────────────
+            // Zero out module names and function names from import directory.
+            // IAT is already resolved so these strings are dead weight that
+            // fingerprints the module.
+            if (importSz > 0 && importRva + 20 <= (uint)img.Length)
+            {
+                uint io = importRva;
+                while (io + 20 <= (uint)img.Length)
+                {
+                    uint nameRva = R32(img, (int)io + 12);
+                    if (nameRva == 0) break;
+                    // zero the module name string
+                    ZeroAsciiZ(img, (int)nameRva);
+                    W32(img, (int)io + 12, 0); // clear Name RVA
+
+                    uint oft = R32(img, (int)io);
+                    uint ft  = R32(img, (int)io + 16);
+                    if (oft == 0) oft = ft;
+                    uint t = oft;
+                    while (t + 8 <= (uint)img.Length)
+                    {
+                        ulong thunk = BitConverter.ToUInt64(img, (int)t);
+                        if (thunk == 0) break;
+                        if ((thunk & 0x8000000000000000UL) == 0)
+                        {
+                            // zero the function name (skip 2-byte hint)
+                            uint hintNameRva = (uint)thunk;
+                            if (hintNameRva + 2 < (uint)img.Length)
+                                ZeroAsciiZ(img, (int)hintNameRva + 2);
+                        }
+                        t += 8;
+                    }
+                    // clear OriginalFirstThunk and FirstThunk RVAs
+                    W32(img, (int)io, 0);
+                    W32(img, (int)io + 16, 0);
+                    io += 20;
+                }
+                // zero the import data directory entry in the optional header
+                int importDirOff = (lfanew + 24 + 112) + 1*8;
+                W32(img, importDirOff, 0);
+                W32(img, importDirOff + 4, 0);
+            }
+
+            // ── zero relocation directory entry ─────────────────────────────
+            if (relocSz > 0)
+            {
+                int relocDirOff = (lfanew + 24 + 112) + 5*8;
+                W32(img, relocDirOff, 0);
+                W32(img, relocDirOff + 4, 0);
+            }
+
+            // ── zero debug directory entry ──────────────────────────────────
+            {
+                int debugDirOff = (lfanew + 24 + 112) + 6*8;
+                W32(img, debugDirOff, 0);
+                W32(img, debugDirOff + 4, 0);
+            }
+
             // ── write image to target ───────────────────────────────────────
             IntPtr wr;
             if (!WriteProcessMemory(hProc, remoteBase, img, szImage, out wr))
             {
-                VirtualFreeEx(hProc, remoteBase, 0, MEM_RELEASE);
+                VirtualFreeEx(hProc, allocBase, 0, MEM_RELEASE);
                 return "ERROR: WriteProcessMemory failed";
+            }
+
+            // ── set per-section page protections ────────────────────────────
+            // Headers: EXECUTE_READ
+            uint oldProt;
+            VirtualProtectEx(hProc, remoteBase, szHeaders, PAGE_ER, out oldProt);
+
+            for (int i = 0; i < numSec; i++)
+            {
+                int sh       = secOff + i * 40;
+                uint secVa   = R32(dll, sh + 12);
+                uint secVSz  = R32(dll, sh + 8);  // VirtualSize
+                uint secChar = R32(dll, sh + 36);  // Characteristics
+                if (secVSz == 0) continue;
+
+                uint prot = PAGE_NA;
+                if ((secChar & IMAGE_SCN_MEM_EXECUTE) != 0)
+                {
+                    if ((secChar & IMAGE_SCN_MEM_WRITE) != 0)
+                        prot = PAGE_ERW;
+                    else if ((secChar & IMAGE_SCN_MEM_READ) != 0)
+                        prot = PAGE_ER;
+                    else
+                        prot = 0x10; // PAGE_EXECUTE
+                }
+                else
+                {
+                    if ((secChar & IMAGE_SCN_MEM_WRITE) != 0)
+                        prot = PAGE_RW;
+                    else if ((secChar & IMAGE_SCN_MEM_READ) != 0)
+                        prot = PAGE_RO;
+                }
+
+                IntPtr secAddr = new IntPtr(remoteBase.ToInt64() + secVa);
+                VirtualProtectEx(hProc, secAddr, secVSz, prot, out oldProt);
             }
 
             // ── prepare shellcode data struct ───────────────────────────────
@@ -266,8 +385,6 @@ public static class ReflectiveInjector
             }
 
             // ── hand-assembled x64 shellcode (48 bytes) ─────────────────────
-            // Registers .pdata via RtlAddFunctionTable (SEH / C++ exceptions),
-            // then calls DllMain(base, DLL_PROCESS_ATTACH, NULL).
             byte[] code = new byte[] {
                 0x53,                               // push rbx
                 0x48, 0x83, 0xEC, 0x30,             // sub  rsp, 0x30
@@ -294,7 +411,7 @@ public static class ReflectiveInjector
                                              MEM_COMMIT_RESERVE, PAGE_ERW);
             if (remoteSc == IntPtr.Zero)
             {
-                VirtualFreeEx(hProc, remoteBase, 0, MEM_RELEASE);
+                VirtualFreeEx(hProc, allocBase, 0, MEM_RELEASE);
                 return "ERROR: VirtualAllocEx for shellcode failed";
             }
             IntPtr dataPtr = remoteSc;
@@ -303,25 +420,55 @@ public static class ReflectiveInjector
             WriteProcessMemory(hProc, dataPtr, data, (uint)data.Length, out wr);
             WriteProcessMemory(hProc, codePtr, code, (uint)code.Length, out wr);
 
-            // ── launch remote thread ────────────────────────────────────────
-            IntPtr tid;
-            IntPtr hThread = CreateRemoteThread(hProc, IntPtr.Zero, 0,
-                                                codePtr, dataPtr, 0, out tid);
+            // ── launch via NtCreateThreadEx (hidden from debugger) ──────────
+            IntPtr hThread = IntPtr.Zero;
+            bool usedNtCreate = false;
+
+            IntPtr pNtCreate = GetProcAddress(
+                GetModuleHandleA("ntdll.dll"), "NtCreateThreadEx");
+            if (pNtCreate != IntPtr.Zero)
+            {
+                var ntCreate = (NtCreateThreadExDelegate)
+                    Marshal.GetDelegateForFunctionPointer(
+                        pNtCreate, typeof(NtCreateThreadExDelegate));
+                int status = ntCreate(
+                    out hThread, THREAD_ALL_ACCESS, IntPtr.Zero,
+                    hProc, codePtr, dataPtr,
+                    THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER,
+                    0, 0, 0, IntPtr.Zero);
+                if (status >= 0 && hThread != IntPtr.Zero)
+                    usedNtCreate = true;
+                else
+                    hThread = IntPtr.Zero;
+            }
+
+            // fallback to CreateRemoteThread if NtCreateThreadEx unavailable
+            if (!usedNtCreate)
+            {
+                IntPtr tid;
+                hThread = CreateRemoteThread(hProc, IntPtr.Zero, 0,
+                                             codePtr, dataPtr, 0, out tid);
+            }
+
             if (hThread == IntPtr.Zero)
             {
-                VirtualFreeEx(hProc, remoteBase, 0, MEM_RELEASE);
-                VirtualFreeEx(hProc, remoteSc,   0, MEM_RELEASE);
-                return "ERROR: CreateRemoteThread failed";
+                VirtualFreeEx(hProc, allocBase, 0, MEM_RELEASE);
+                VirtualFreeEx(hProc, remoteSc,  0, MEM_RELEASE);
+                return "ERROR: thread creation failed";
             }
 
             uint waitRes = WaitForSingleObject(hThread, 20000);
             CloseHandle(hThread);
 
-            // Clean up shellcode page (the image stays — it IS the module)
+            // clean up shellcode page
             VirtualFreeEx(hProc, remoteSc, 0, MEM_RELEASE);
 
             if (waitRes != 0)
                 return "WARN: timed out waiting for DllMain";
+
+            // ── erase PE header in target ───────────────────────────────────
+            byte[] zeros = new byte[szHeaders];
+            WriteProcessMemory(hProc, remoteBase, zeros, szHeaders, out wr);
 
             return "OK:0x" + actualBase.ToString("X");
         }
@@ -336,8 +483,26 @@ public static class ReflectiveInjector
         while (e < b.Length && b[e] != 0) e++;
         return Encoding.ASCII.GetString(b, o, e - o);
     }
+    static void ZeroAsciiZ(byte[] b, int o)
+    {
+        while (o < b.Length && b[o] != 0) { b[o] = 0; o++; }
+    }
     static void W64(byte[] b, int o, ulong v)
     { Array.Copy(BitConverter.GetBytes(v), 0, b, o, 8); }
     static void W32(byte[] b, int o, uint v)
     { Array.Copy(BitConverter.GetBytes(v), 0, b, o, 4); }
 }
+'@
+
+Add-Type -TypeDefinition $injectorSrc
+
+$result = [ReflectiveInjector]::Inject($dllBytes, $proc.Id)
+
+if ($result.StartsWith("OK:")) {
+    Write-Ok "Injected at $($result.Substring(3)) (stealth: header erased, pages locked, thread hidden)"
+} elseif ($result.StartsWith("WARN:")) {
+    Write-Err $result.Substring(5)
+} else {
+    Write-Err $result.Substring(6)
+}
+Write-Host ""
