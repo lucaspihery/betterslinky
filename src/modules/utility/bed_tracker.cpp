@@ -19,6 +19,7 @@
 #include "config/settings.hpp"
 #include "gui/widgets.hpp"
 #include "minecraft/game_helpers.hpp"
+#include "util/alert_sound.hpp"
 #include "util/math.hpp"
 #include "util/time.hpp"
 
@@ -64,6 +65,8 @@ config::BoolSetting s_alerts{{}, "Alerts", true, true, {}};
 config::FloatSetting s_alert_range{{}, "Range", "%.0f blocks", 1.0f, 0.0f, 8.0f, 128.0f, 48.0f, 48.0f};
 config::BoolSetting s_alert_pearl{{}, "On ender pearl", true, true, {}};
 config::BoolSetting s_sound{{}, "Sound", true, true, {}};
+config::ModeSetting s_sound_style{{}, "Sound style", sound::kStyleCount, 0, sound::kStyleNames, 0, 0, false, {}};
+config::FloatSetting s_sound_volume{{}, "Volume", "%.0f%%", 0.05f, 100.0f, 0.0f, 1.0f, 0.6f, 0.6f};
 config::FloatSetting s_alert_frequency{{}, "Frequency", "%.0f s", 1.0f, 0.0f, 1.0f, 30.0f, 5.0f, 5.0f};
 config::BoolSetting s_macro{{}, "Run command", false, false, {}};
 config::FloatSetting s_macro_range{{}, "Command range", "%.0f blocks", 1.0f, 0.0f, 8.0f, 128.0f, 24.0f, 24.0f};
@@ -92,6 +95,7 @@ bool s_has_bed = false;
 minecraft::Vec3i s_bed{};
 int s_distance = 0;
 double s_last_macro = 0.0;
+double s_volume_preview_at = 0.0; // GUI thread: pending volume preview.
 std::unordered_map<std::string, double> s_alert_times;
 std::unordered_set<int> s_seen_pearls;
 std::unordered_set<std::string> s_team_players;
@@ -216,6 +220,11 @@ void alert(events::JniContext* jni, const std::string& message) noexcept {
     minecraft::print_client_chat(jni, "%s", (SEC "b[Bed Tracker] " + message).c_str());
 }
 
+void play_alert_sound(float pitch) noexcept {
+    const int style = std::clamp(s_sound_style.value, 0, sound::kStyleCount - 1);
+    sound::play(static_cast<sound::Style>(style), pitch, s_sound_volume.value);
+}
+
 void send_chat_command(events::GameContext* ctx, const char* command) noexcept {
     events::JniContext* jni = ctx->jni;
     JNIEnv* env = jni->env;
@@ -300,7 +309,9 @@ void on_post_living_update(void* raw_event) noexcept {
     s_distance = static_cast<int>(std::sqrt(own_dx * own_dx + own_dz * own_dz)) + 1;
     const math::Vec3d bed_center = math::make_vec3(s_bed.x + 0.5, s_bed.y + 0.5, s_bed.z + 0.5);
 
+    // Enemy near the bed: normal pitch. Ender pearl only: a lower version of the same sound.
     bool play_sound = false;
+    bool sound_near_bed = false;
     bool run_macro = false;
     const double alert_delay = s_alert_frequency.value;
     const bool macro_ready = now - s_last_macro >= s_macro_delay.value;
@@ -352,6 +363,7 @@ void on_post_living_update(void* raw_event) noexcept {
                         ? to_utf8(env, minecraft::chat_component_get_formatted_text(jni, component))
                         : name;
                     if (near_bed) {
+                        sound_near_bed = true;
                         alert(jni, display + SEC "r " SEC "fis " +
                                        std::to_string(static_cast<int>(distance) + 1) + " blocks away from your bed");
                     } else {
@@ -369,7 +381,7 @@ void on_post_living_update(void* raw_event) noexcept {
     }
 
     if (play_sound && s_sound.value) {
-        MessageBeep(MB_ICONASTERISK);
+        play_alert_sound(sound_near_bed ? 1.0f : 0.75f);
     }
     if (run_macro) {
         s_last_macro = now;
@@ -457,6 +469,21 @@ void render_settings(gui::ClickGui* gui, gui::GuiRenderer* renderer) noexcept {
     s_alert_pearl.render(gui, renderer);
     s_alert_frequency.render(gui, renderer);
     s_sound.render(gui, renderer);
+    // Changing the style or the volume plays the new sound once, as a preview.
+    const int previous_style = s_sound_style.value;
+    const float previous_volume = s_sound_volume.value;
+    s_sound_style.render(gui, renderer);
+    s_sound_volume.render(gui, renderer);
+    if (s_sound_style.value != previous_style) {
+        play_alert_sound(1.0f);
+    }
+    if (s_sound_volume.value != previous_volume) {
+        s_volume_preview_at = time::now_seconds() + 0.35; // Once the slider settles.
+    }
+    if (s_volume_preview_at != 0.0 && time::now_seconds() >= s_volume_preview_at) {
+        s_volume_preview_at = 0.0;
+        play_alert_sound(1.0f);
+    }
     gui::widgets::render_section_header(gui, renderer, "Command");
     s_macro.render(gui, renderer);
     s_macro_range.render(gui, renderer);
@@ -475,6 +502,8 @@ void visit_config(config::ConfigArchive* ar) noexcept {
     s_alert_pearl.visit(ar, "alert_on_pearl");
     s_alert_frequency.visit(ar, "alert_frequency");
     s_sound.visit(ar, "sound");
+    s_sound_style.visit(ar, "sound_style");
+    s_sound_volume.visit(ar, "sound_volume");
     s_macro.visit(ar, "macro");
     s_macro_range.visit(ar, "macro_range");
     s_macro_pearl.visit(ar, "macro_on_pearl");
