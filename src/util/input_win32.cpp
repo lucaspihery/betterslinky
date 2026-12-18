@@ -222,8 +222,14 @@ LRESULT CALLBACK slinky_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
     }
 
     if (msg == WM_DESTROY) {
+        // LWJGL destroys and recreates the window when it switches to or from fullscreen. Forward the
+        // message to the game's own window procedure first (clearing it before the call used to
+        // swallow WM_DESTROY), then forget this window so the new one is hooked on the next frame.
+        const WNDPROC original = g_original_wndproc;
+        g_set_wnd_long(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original));
         g_original_wndproc = nullptr;
         g_hooked_hwnd = nullptr;
+        return g_call_wndproc(original, hwnd, msg, wparam, lparam);
     }
     return g_call_wndproc(g_original_wndproc, hwnd, msg, wparam, lparam);
 }
