@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <immintrin.h>
+#include <thread>
 
 #include <glad/glad.h>
 
@@ -18,6 +19,8 @@
 namespace slinky::modules {
 
 namespace {
+
+constexpr uint32_t kLockSpinsBeforeYield = 64;
 
 int32_t s_last_queued_pkt_id = 0;
 int32_t s_last_released_pkt_id = 0;
@@ -43,8 +46,14 @@ float s_target_goal_yaw = 0.0f;
 int32_t s_indicator_interp_steps = 0;
 
 void acquire_lock() noexcept {
-    while (s_lock.test_and_set(std::memory_order_acquire)) {
-        _mm_pause();
+    // Spin briefly, then yield: if the holder was preempted, pure spinning would burn the rest of
+    // this thread's time slice (up to ~15 ms on Windows) and show up as a frame hitch.
+    for (uint32_t spins = 0; s_lock.test_and_set(std::memory_order_acquire); ++spins) {
+        if (spins < kLockSpinsBeforeYield) {
+            _mm_pause();
+        } else {
+            std::this_thread::yield();
+        }
     }
 }
 

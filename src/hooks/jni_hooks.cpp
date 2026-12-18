@@ -752,6 +752,11 @@ jboolean JNICALL hook_set_block_1_7(
     core::ClientRuntime& rt = core::runtime();
     events::JniContext jni{rt.mappings, env};
 
+    // Every block change on the client passes here: skip the block lookup when nothing listens.
+    if (rt.module_manager.has_no_subscribers(events::kEventWorldBlockUpdate)) {
+        return minecraft::world_set_block_1_7(&jni, world, x, y, z, block, metadata, flags) ? JNI_TRUE : JNI_FALSE;
+    }
+
     events::WorldBlockUpdateEvent ev{};
     ev.id = events::kEventWorldBlockUpdate;
     ev.jni = &jni;
@@ -778,6 +783,12 @@ jboolean JNICALL hook_set_block_1_8(
     (void)cls;
     core::ClientRuntime& rt = core::runtime();
     events::JniContext jni{rt.mappings, env};
+
+    // Every block change on the client passes here: skip the position and block lookups (five JNI
+    // calls) when nothing listens.
+    if (rt.module_manager.has_no_subscribers(events::kEventWorldBlockUpdate)) {
+        return minecraft::world_set_block_state_1_8(&jni, world, block_pos, block_state, flags) ? JNI_TRUE : JNI_FALSE;
+    }
 
     const minecraft::Vec3i pos = minecraft::block_pos_to_vec3i(&jni, block_pos);
     jobject block = minecraft::iblock_state_get_block(&jni, block_state);

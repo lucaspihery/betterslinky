@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -516,31 +517,68 @@ bool bed_tracker_get_bed(events::GameContext* ctx, minecraft::Vec3i* out_bed) no
 
 bool find_nearest_bed(events::GameContext* ctx, const minecraft::Vec3i& center, int radius,
                       minecraft::Vec3i* out_bed) noexcept {
+    // Reads the raw block arrays of the chunk sections around `center` (one JNI round-trip per
+    // section) instead of asking the world for each block: a radius of 25 is 132,651 blocks, and
+    // the per-block lookups (several JNI calls each) froze the game for a noticeable moment.
     events::JniContext* jni = ctx->jni;
     JNIEnv* env = jni->env;
-    jobject mutable_pos =
-        (jni->mappings->version != 0) ? minecraft::block_pos_new(jni, 0, 0, 0) : nullptr;
+    const bool legacy = minecraft::is_version_1_7_10(jni); // 8-bit ids instead of 16-bit states.
+    const int min_y = std::max(0, center.y - radius);
+    const int max_y = std::min(255, center.y + radius);
+    if (min_y > max_y) {
+        return false;
+    }
 
     bool found = false;
     int best_distance = 0;
-    for (int x = center.x - radius; x <= center.x + radius; ++x) {
-        for (int z = center.z - radius; z <= center.z + radius; ++z) {
-            // One local frame per column keeps the JNI local reference table small.
-            if (env->PushLocalFrame(256) != 0) {
+    for (int chunk_x = (center.x - radius) >> 4; chunk_x <= (center.x + radius) >> 4; ++chunk_x) {
+        for (int chunk_z = (center.z - radius) >> 4; chunk_z <= (center.z + radius) >> 4; ++chunk_z) {
+            // One local frame per chunk keeps the JNI local reference table small.
+            if (env->PushLocalFrame(16) != 0) {
+                env->ExceptionClear();
                 return found;
             }
-            for (int y = std::max(0, center.y - radius); y <= std::min(255, center.y + radius); ++y) {
-                jobject block = minecraft::world_get_block_mutable_pos(jni, ctx->world, mutable_pos, x, y, z);
-                if (minecraft::block_get_id(jni, block) == kBedBlockId) {
-                    const int dx = x - center.x, dy = y - center.y, dz = z - center.z;
-                    const int distance = dx * dx + dy * dy + dz * dz;
-                    if (!found || distance < best_distance) {
-                        found = true;
-                        best_distance = distance;
-                        *out_bed = {x, y, z};
-                    }
+            jobject chunk = minecraft::world_get_chunk_from_chunk_coords(jni, ctx->world, chunk_x, chunk_z);
+            jobjectArray storages = (chunk != nullptr) ? minecraft::chunk_get_storage_arrays(jni, chunk) : nullptr;
+            if (env->ExceptionCheck() != JNI_FALSE) {
+                env->ExceptionClear();
+                storages = nullptr;
+            }
+            for (int section = min_y >> 4; storages != nullptr && section <= (max_y >> 4); ++section) {
+                jobject storage = env->GetObjectArrayElement(storages, section);
+                if (storage == nullptr) {
+                    continue; // Empty section: only air.
                 }
-                env->DeleteLocalRef(block);
+                auto data = static_cast<jarray>(minecraft::extended_block_storage_get_data(jni, storage));
+                if (data != nullptr) {
+                    // No JNI call is allowed until the array is released.
+                    void* raw = env->GetPrimitiveArrayCritical(data, nullptr);
+                    if (raw != nullptr) {
+                        for (int i = 0; i < 4096; ++i) {
+                            const int id = legacy ? static_cast<const uint8_t*>(raw)[i]
+                                                  : (static_cast<const uint16_t*>(raw)[i] >> 4);
+                            if (id != kBedBlockId) {
+                                continue;
+                            }
+                            const int x = (chunk_x << 4) + (i & 15);
+                            const int y = (section << 4) + (i >> 8);
+                            const int z = (chunk_z << 4) + ((i >> 4) & 15);
+                            const int dx = x - center.x, dy = y - center.y, dz = z - center.z;
+                            if (std::abs(dx) > radius || y < min_y || y > max_y || std::abs(dz) > radius) {
+                                continue;
+                            }
+                            const int distance = dx * dx + dy * dy + dz * dz;
+                            if (!found || distance < best_distance) {
+                                found = true;
+                                best_distance = distance;
+                                *out_bed = {x, y, z};
+                            }
+                        }
+                        env->ReleasePrimitiveArrayCritical(data, raw, JNI_ABORT);
+                    }
+                    env->DeleteLocalRef(data);
+                }
+                env->DeleteLocalRef(storage);
             }
             env->PopLocalFrame(nullptr);
         }
