@@ -6,7 +6,7 @@
 //
 // Build (all modes):
 //   clang-cl /nologo /EHsc /O2 /W3 /std:c++17 ^
-//       /Fe:betterslinky-inject.exe ^
+//       /Fe:BetterSlinky.exe ^
 //       injector/betterslinky-inject.cpp injector/manual_map.cpp ^
 //       user32.lib kernel32.lib advapi32.lib
 //
@@ -587,14 +587,14 @@ static int run(int argc, wchar_t** argv) {
         else if (wcscmp(a, L"--list")       == 0) do_list      = true;
         else if (wcscmp(a, L"-m") == 0 || wcscmp(a, L"--manual-map") == 0) g_manual_map = true;
         else if (wcscmp(a, L"-h") == 0 || wcscmp(a, L"--help")       == 0)
-            { usage("betterslinky-inject.exe"); return 0; }
+            { usage("BetterSlinky.exe"); return 0; }
         else if ((wcscmp(a, L"-p") == 0 || wcscmp(a, L"--pid")  == 0) && i + 1 < argc)
             target_pid = (DWORD)_wtoi(argv[++i]);
         else if ((wcscmp(a, L"-n") == 0 || wcscmp(a, L"--name") == 0) && i + 1 < argc)
             proc_name = argv[++i];
         else if ((wcscmp(a, L"-l") == 0 || wcscmp(a, L"--lib")  == 0) && i + 1 < argc)
             dll_hint = argv[++i];
-        else { log_err("Unknown option: %ls", a); usage("betterslinky-inject.exe"); return 1; }
+        else { log_err("Unknown option: %ls", a); usage("BetterSlinky.exe"); return 1; }
     }
 
     if (g_color) fputs(COL_RESET, stdout);   // plain text in white, not grey
