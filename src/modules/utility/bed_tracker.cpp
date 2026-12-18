@@ -233,24 +233,12 @@ void reset_game_state() {
     s_team_players.clear();
 }
 
-// Drops the § formatting codes (UTF-8 "\xC2\xA7" and the code character after it).
-std::string strip_formatting_utf8(const std::string& text) {
-    std::string plain;
-    plain.reserve(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (text.compare(i, 2, SEC) == 0) {
-            i += 2; // The code character is skipped by the loop's increment.
-        } else {
-            plain.push_back(text[i]);
-        }
-    }
-    return plain;
-}
-
-// A Betterslinky notification, or a chat line when notifications are off or hidden.
-void alert(events::JniContext* jni, NotificationKind kind, const std::string& message) noexcept {
+// A short Betterslinky notification (`toast`, plain text), or the longer chat line `message`
+// when notifications are off or hidden.
+void alert(events::JniContext* jni, NotificationKind kind, const std::string& toast,
+           const std::string& message) noexcept {
     try {
-        if (post_notification(kind, ("Bed Tracker: " + strip_formatting_utf8(message)).c_str())) {
+        if (post_notification(kind, toast.c_str())) {
             return;
         }
         minecraft::print_client_chat(jni, "%s", (SEC "b[Bed Tracker] " + message).c_str());
@@ -345,7 +333,7 @@ void check_bed(events::GameContext* ctx, double now) noexcept {
     if (s_bed_missing_checks >= 2) {
         s_bed_destroyed = true;
         s_nearby_players.clear();
-        alert(ctx->jni, NotificationKind::Alert, SEC "cYour bed was destroyed. " SEC "7Alerts are off until the next game.");
+        alert(ctx->jni, NotificationKind::Alert, "Bed destroyed", SEC "cYour bed was destroyed. " SEC "7Alerts are off until the next game.");
     }
 }
 
@@ -359,7 +347,7 @@ void scan_for_bed(events::GameContext* ctx) noexcept {
     };
     minecraft::Vec3i bed{};
     if (!find_nearest_bed(ctx, center, kScanRadius, &bed)) {
-        alert(ctx->jni, NotificationKind::Error, SEC "cGame started, but no bed was found nearby");
+        alert(ctx->jni, NotificationKind::Error, "No bed found", SEC "cGame started, but no bed was found nearby");
         return;
     }
     s_bed = bed;
@@ -368,7 +356,7 @@ void scan_for_bed(events::GameContext* ctx) noexcept {
     s_bed_missing_checks = 0;
     char message[128];
     std::snprintf(message, sizeof(message), SEC "fWhitelisted your bed at (%d, %d, %d)", bed.x, bed.y, bed.z);
-    alert(ctx->jni, NotificationKind::Success, message);
+    alert(ctx->jni, NotificationKind::Success, "Bed found", message);
 }
 
 // A different world forgets the bed (and a pending spawn packet).
@@ -433,7 +421,7 @@ void on_post_living_update(void* raw_event) noexcept {
         if (minecraft::entity_get_type_id(jni, entity) == kEnderPearlEntityType &&
             s_seen_pearls.insert(minecraft::entity_get_id(jni, entity)).second) {
             if (s_alert_pearl.value) {
-                alert(jni, NotificationKind::Alert, SEC "fDetected " SEC "5Ender Pearl");
+                alert(jni, NotificationKind::Alert, "Pearl thrown", SEC "fDetected " SEC "5Ender Pearl");
                 play_sound = true;
             }
             run_macro = run_macro || (s_macro_pearl.value && macro_ready);
@@ -484,10 +472,11 @@ void on_post_living_update(void* raw_event) noexcept {
                     s_alert_times[name] = now;
                     if (near_bed) {
                         sound_near_bed = true;
-                        alert(jni, NotificationKind::Alert, display + SEC "r " SEC "fis " +
+                        alert(jni, NotificationKind::Alert, name + " " + std::to_string(static_cast<int>(distance) + 1) + "m away",
+                              display + SEC "r " SEC "fis " +
                                        std::to_string(static_cast<int>(distance) + 1) + " blocks away from your bed");
                     } else {
-                        alert(jni, NotificationKind::Alert, display + SEC "r " SEC "fhas " SEC "5Ender Pearl");
+                        alert(jni, NotificationKind::Alert, name + " has a pearl", display + SEC "r " SEC "fhas " SEC "5Ender Pearl");
                     }
                     play_sound = true;
                 }
@@ -512,7 +501,7 @@ void on_post_living_update(void* raw_event) noexcept {
     if (run_macro) {
         s_last_macro = now;
         const char* command = kMacroCommands[std::clamp(s_macro_command.value, 0, 3)];
-        alert(jni, NotificationKind::Info, std::string(SEC "fRunning " SEC "6") + command);
+        alert(jni, NotificationKind::Info, std::string("Running ") + command, std::string(SEC "fRunning " SEC "6") + command);
         send_chat_command(ctx, command);
     }
 }
