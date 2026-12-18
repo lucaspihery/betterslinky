@@ -52,6 +52,14 @@ void add_note(std::vector<float>& out, const Note& note, const Partial* partials
 std::vector<float> synthesize(Style style, double pitch) {
     std::vector<float> out;
     switch (style) {
+    case Style::Double: {
+        // Two short pulses of the same note, with a quick fade so each one stays round.
+        static constexpr Partial kPartials[] = {{1.0, 1.0, 0.05}, {2.0, 0.2, 0.03}};
+        out.assign(static_cast<size_t>(0.34 * kSampleRate), 0.0f);
+        add_note(out, {0.0, 1174.7 * pitch, 0.75}, kPartials, 2, 0.004);
+        add_note(out, {0.14, 1174.7 * pitch, 0.75}, kPartials, 2, 0.004);
+        break;
+    }
     case Style::Chime: {
         // E6 then B6: a soft "ding-ding" with a warm octave overtone.
         static constexpr Partial kPartials[] = {{1.0, 1.0, 0.28}, {2.0, 0.25, 0.12}, {3.0, 0.06, 0.06}};
