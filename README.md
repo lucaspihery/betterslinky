@@ -109,5 +109,5 @@ With Minecraft open and a world loaded, run in PowerShell:
 irm https://github.com/lucaspihery/betterslinky/releases/latest/download/install.ps1 | iex
 ```
 
-Downloads `libslinky.dll` from the latest release and injects it — no exe needed.
+Downloads `libslinky.dll` into memory and manually maps it — no file on disk, hidden from module lists.
 See [`installer/README.md`](installer/README.md) for details.

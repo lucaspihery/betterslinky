@@ -6,10 +6,9 @@ Run this in PowerShell with Minecraft (1.7.10 / 1.8.9, 64-bit) open and a world 
 irm https://github.com/lucaspihery/betterslinky/releases/latest/download/install.ps1 | iex
 ```
 
-It downloads `libslinky.dll` from the latest GitHub release into `%TEMP%` and
-injects it into the running Minecraft process with a remote `LoadLibraryW` call
-— the same thing `BetterSlinky.exe` does in its default mode, but with no exe to
-download.
+It downloads `libslinky.dll` from the latest GitHub release **directly into
+memory** and manually maps it into the running Minecraft process — no file is
+ever written to disk and the DLL is invisible to module-list scans.
 
 ## What has to be published for the command to work
 
