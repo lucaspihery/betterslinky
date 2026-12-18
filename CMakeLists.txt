@@ -116,6 +116,7 @@ set(SLINKY_CORE_SOURCES
     src/util/input_win32.cpp
     src/util/keycodes.cpp
     src/util/random.cpp
+    src/util/alert_sound.cpp
     src/util/time.cpp
     src/events/module_manager.cpp
     src/config/profile_manager.cpp
@@ -252,6 +253,7 @@ target_link_libraries(slinky PRIVATE
     gdi32
     user32
     shell32
+    winmm
 )
 
 if(MINGW)
