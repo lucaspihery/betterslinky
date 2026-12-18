@@ -378,8 +378,21 @@ static void usage(const char* name) {
 
 // == entry point ==============================================================
 
-int wmain(int argc, wchar_t** argv) {
-    enable_vt_colors();
+// Keep the console window open a few seconds before exiting, so the result
+// (success or error) stays readable when the injector is launched by double-click.
+#define CLOSE_DELAY_SEC 3
+
+static void countdown_before_exit() {
+    printf("\n");
+    for (int s = CLOSE_DELAY_SEC; s > 0; --s) {
+        printf("\rClosing in %d s... ", s);
+        fflush(stdout);
+        Sleep(1000);
+    }
+    printf("\n");
+}
+
+static int run(int argc, wchar_t** argv) {
 
     DWORD          target_pid = 0;
     const wchar_t* proc_name  = nullptr;
@@ -434,4 +447,11 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     return inject(target_pid, dll_path) ? 0 : 1;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    enable_vt_colors();
+    int rc = run(argc, argv);
+    countdown_before_exit();
+    return rc;
 }
