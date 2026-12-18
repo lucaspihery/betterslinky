@@ -241,6 +241,28 @@ void play_alert_sound(float pitch) noexcept {
     sound::play(static_cast<sound::Style>(style), pitch, s_sound_volume.value);
 }
 
+// Dead players linger for the death animation (health 0), and on BedWars servers they then
+// float around as invisible spectators until they respawn. Neither is a threat to the bed.
+// An enemy under an invisibility potion is still one: unlike a spectator, they hold an item or
+// wear armour, so only an invisible player with empty hands and no armour is skipped.
+bool is_dead_or_spectating(events::JniContext* jni, jobject player, jobject local_player) noexcept {
+    JNIEnv* env = jni->env;
+    if (minecraft::entity_is_dead(jni, player) || minecraft::living_get_health(jni, player) <= 0.0f) {
+        return true;
+    }
+    if (!minecraft::player_is_invisible_to_player(jni, player, local_player)) {
+        return false;
+    }
+    for (int32_t slot = 0; slot <= 4; ++slot) { // 0 = held item, 1-4 = armour.
+        jobject item = minecraft::player_get_equipment_in_slot(jni, player, slot);
+        if (item != nullptr) {
+            env->DeleteLocalRef(item);
+            return false;
+        }
+    }
+    return true;
+}
+
 void send_chat_command(events::GameContext* ctx, const char* command) noexcept {
     events::JniContext* jni = ctx->jni;
     JNIEnv* env = jni->env;
@@ -406,7 +428,8 @@ void on_post_living_update(void* raw_event) noexcept {
         }
         jobject other = minecraft::java_list_get(jni, players, i);
         if (env->IsSameObject(other, ctx->local_player) == JNI_FALSE &&
-            !minecraft::player_has_tag_flags(jni, other, minecraft::kPlayerTagExcludedMask)) {
+            !minecraft::player_has_tag_flags(jni, other, minecraft::kPlayerTagExcludedMask) &&
+            !is_dead_or_spectating(jni, other, ctx->local_player)) {
             const std::string name = to_utf8(env, minecraft::entity_get_name(jni, other));
             if (s_team_players.count(name) == 0 &&
                 minecraft::entity_get_team_color_code(jni, other) == own_color) {
