@@ -86,6 +86,71 @@ static void spin_clear() {
     fflush(stdout);
 }
 
+// == pixel-art dachshund ======================================================
+//
+// Drawn with 24-bit ANSI colors and the half-block "▀": each console character
+// shows two pixels (foreground on top, background below). Skipped with --no-color.
+
+static const char* const DOG[] = {
+    "..........................KKKKK.....",
+    ".........................KBBBBBK....",
+    "........................KBBBBBBBK...",
+    "........................KBBBWEBBBKK.",
+    "..KK...................KDDBBBBBBBBBK",
+    ".KBK..................KDDDDBBBBBLLNK",
+    ".KBK.KKKKKKKKKKKKKKKKKDDDDDKBBLLLLK.",
+    "..KBKBBBBBBBBBBBBBBBBBCDDDDKKKKKKK..",
+    "...KBBBBBBBBBBBBBBBBBBCKDDK.........",
+    "...KBBBBBBBBBBBBBBBBBBBCKK..........",
+    "...KBBBBBLLLLLLLLLLLLBBBK...........",
+    "....KBBKKKKKKKKKKKKKKBBK............",
+    "....KBBK............KBBK............",
+    "...KBBBK...........KBBBK............",
+    "...KKKKK...........KKKKK............",
+    "....................................",
+};
+
+static bool dog_rgb(char c, int* r, int* g, int* b) {
+    switch (c) {
+        case 'K': *r = 40;  *g = 22;  *b = 14;  return true;  // outline
+        case 'B': *r = 150; *g = 82;  *b = 38;  return true;  // coat
+        case 'D': *r = 92;  *g = 48;  *b = 22;  return true;  // ear
+        case 'L': *r = 214; *g = 160; *b = 100; return true;  // snout, belly
+        case 'W': *r = 255; *g = 255; *b = 255; return true;  // eye shine
+        case 'E': *r = 10;  *g = 10;  *b = 10;  return true;  // eye
+        case 'N': *r = 20;  *g = 20;  *b = 20;  return true;  // nose
+        case 'C': *r = 220; *g = 40;  *b = 40;  return true;  // collar
+        default:  return false;
+    }
+}
+
+static void print_dog() {
+    if (!g_color) return;
+    UINT old_cp = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    const int rows = (int)(sizeof(DOG) / sizeof(DOG[0]));
+    for (int y = 0; y + 1 < rows; y += 2) {
+        fputs("  ", stdout);
+        for (int x = 0; DOG[y][x]; ++x) {
+            int tr, tg, tb, br, bg, bb;
+            bool top = dog_rgb(DOG[y][x], &tr, &tg, &tb);
+            bool bot = dog_rgb(DOG[y + 1][x], &br, &bg, &bb);
+            if (top && bot)
+                printf("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm\xE2\x96\x80" COL_RESET, tr, tg, tb, br, bg, bb);
+            else if (top)
+                printf("\x1b[38;2;%d;%d;%dm\xE2\x96\x80" COL_RESET, tr, tg, tb);
+            else if (bot)
+                printf("\x1b[38;2;%d;%d;%dm\xE2\x96\x84" COL_RESET, br, bg, bb);
+            else
+                putchar(' ');
+        }
+        putchar('\n');
+    }
+    putchar('\n');
+    fflush(stdout);
+    SetConsoleOutputCP(old_cp);
+}
+
 // == process detection ========================================================
 
 static const wchar_t* MC_WINDOW_CLASSES[] = { L"LWJGL", L"GLFW30", L"LWJGL Canary", nullptr };
@@ -420,6 +485,7 @@ static int run(int argc, wchar_t** argv) {
 
     if (g_color) printf(COL_BOLD COL_CYAN "\nBetterSlinky Injector v" VERSION COL_RESET "\n\n");
     else         printf("\nBetterSlinky Injector v" VERSION "\n\n");
+    print_dog();
 
     wchar_t dll_path[PATH_MAX_W] = {};
     if (!resolve_dll_path(dll_hint, dll_path, PATH_MAX_W)) {
