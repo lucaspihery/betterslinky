@@ -31,7 +31,8 @@
 
 // == ANSI colors ==============================================================
 
-#define COL_RESET   "\x1b[0m"
+#define COL_RESET   "\x1b[0;97m"   // back to plain text, in bright white
+#define COL_DEFAULT "\x1b[0m"      // the console's own colours, restored on exit
 #define COL_BOLD    "\x1b[1m"
 #define COL_RED     "\x1b[31m"
 #define COL_GREEN   "\x1b[32m"
@@ -226,7 +227,7 @@ static DWORD WINAPI dog_thread(LPVOID) {
 
 // Restores the cursor and the code page if the user closes with Ctrl+C.
 static BOOL WINAPI on_console_ctrl(DWORD) {
-    fputs("\x1b[?25h" COL_RESET, stdout);
+    fputs("\x1b[?25h" COL_DEFAULT, stdout);
     fflush(stdout);
     if (g_old_cp) SetConsoleOutputCP(g_old_cp);
     return FALSE;
@@ -596,6 +597,8 @@ static int run(int argc, wchar_t** argv) {
         else { log_err("Unknown option: %ls", a); usage("betterslinky-inject.exe"); return 1; }
     }
 
+    if (g_color) fputs(COL_RESET, stdout);   // plain text in white, not grey
+
     if (do_list) { list_processes(); return 0; }
 
     // Title centred over the dog (2-column indent + 40 pixels wide).
@@ -641,5 +644,6 @@ int wmain(int argc, wchar_t** argv) {
     enable_vt_colors();
     int rc = run(argc, argv);
     countdown_before_exit();
+    if (g_color) { fputs(COL_DEFAULT, stdout); fflush(stdout); }
     return rc;
 }
