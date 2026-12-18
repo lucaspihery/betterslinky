@@ -41,6 +41,13 @@
 static bool g_color = true;
 static bool g_anim  = true;
 
+// All console output goes through g_out, because the dachshund is redrawn
+// from its own thread while the injection logs below it.
+static CRITICAL_SECTION g_out;
+// Lines printed since the line right under the dog, so the dog thread knows
+// how far up to move the cursor to redraw it.
+static int g_lines_below = 0;
+
 static void enable_vt_colors() {
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     if (h == INVALID_HANDLE_VALUE) { g_color = false; return; }
@@ -50,25 +57,29 @@ static void enable_vt_colors() {
         g_color = false;
 }
 
+static void log_line(FILE* f, const char* tag_col, const char* tag, const char* fmt, va_list va) {
+    EnterCriticalSection(&g_out);
+    fflush(stdout);
+    if (g_color) fprintf(f, "%s%s" COL_RESET, tag_col, tag);
+    else         fputs(tag, f);
+    vfprintf(f, fmt, va);
+    fputc('\n', f);
+    fflush(f);
+    ++g_lines_below;
+    LeaveCriticalSection(&g_out);
+}
+
 void log_ok(const char* fmt, ...) {
-    fputs(g_color ? COL_GREEN "[+] " COL_RESET : "[+] ", stdout);
-    va_list va; va_start(va, fmt); vprintf(fmt, va); va_end(va);
-    putchar('\n'); fflush(stdout);
+    va_list va; va_start(va, fmt); log_line(stdout, COL_GREEN, "[+] ", fmt, va); va_end(va);
 }
 void log_info(const char* fmt, ...) {
-    fputs(g_color ? COL_CYAN "[*] " COL_RESET : "[*] ", stdout);
-    va_list va; va_start(va, fmt); vprintf(fmt, va); va_end(va);
-    putchar('\n'); fflush(stdout);
+    va_list va; va_start(va, fmt); log_line(stdout, COL_CYAN, "[*] ", fmt, va); va_end(va);
 }
 void log_warn(const char* fmt, ...) {
-    fputs(g_color ? COL_YELLOW "[!] " COL_RESET : "[!] ", stdout);
-    va_list va; va_start(va, fmt); vprintf(fmt, va); va_end(va);
-    putchar('\n'); fflush(stdout);
+    va_list va; va_start(va, fmt); log_line(stdout, COL_YELLOW, "[!] ", fmt, va); va_end(va);
 }
 void log_err(const char* fmt, ...) {
-    fputs(g_color ? COL_RED "[-] " COL_RESET : "[-] ", stderr);
-    va_list va; va_start(va, fmt); vfprintf(stderr, fmt, va); va_end(va);
-    fputc('\n', stderr); fflush(stderr);
+    va_list va; va_start(va, fmt); log_line(stderr, COL_RED, "[-] ", fmt, va); va_end(va);
 }
 
 // == spinner ==================================================================
@@ -77,37 +88,65 @@ static int g_spin_idx = 0;
 static void spin(const char* msg) {
     if (!g_anim) return;
     static const char* F = "|/-\\";
+    EnterCriticalSection(&g_out);
     printf("\r%s%c%s %s... ", g_color ? COL_CYAN : "", F[g_spin_idx++ & 3], g_color ? COL_RESET : "", msg);
     fflush(stdout);
+    LeaveCriticalSection(&g_out);
 }
 static void spin_clear() {
     if (!g_anim) return;
+    EnterCriticalSection(&g_out);
     printf("\r                                              \r");
     fflush(stdout);
+    LeaveCriticalSection(&g_out);
 }
 
 // == pixel-art dachshund ======================================================
 //
 // Drawn with 24-bit ANSI colors and the half-block "▀": each console character
-// shows two pixels (foreground on top, background below). Skipped with --no-color.
+// shows two pixels (foreground on top, background below). It trots on the spot
+// in a loop, like a GIF, from its own thread while the injection runs, and
+// stops when the injector exits. Static with --no-anim, hidden with --no-color.
 
 static const char* const DOG[] = {
-    "..........................KKKKK.....",
-    ".........................KBBBBBK....",
-    "........................KBBBBBBBK...",
-    "........................KBBBWEBBBKK.",
-    "..KK...................KDDBBBBBBBBBK",
-    ".KBK..................KDDDDBBBBBLLNK",
-    ".KBK.KKKKKKKKKKKKKKKKKDDDDDKBBLLLLK.",
-    "..KBKBBBBBBBBBBBBBBBBBCDDDDKKKKKKK..",
-    "...KBBBBBBBBBBBBBBBBBBCKDDK.........",
-    "...KBBBBBBBBBBBBBBBBBBBCKK..........",
-    "...KBBBBBLLLLLLLLLLLLBBBK...........",
-    "....KBBKKKKKKKKKKKKKKBBK............",
-    "....KBBK............KBBK............",
-    "...KBBBK...........KBBBK............",
-    "...KKKKK...........KKKKK............",
-    "....................................",
+    "..........................KKKK..........",
+    "........................KKBBBBKK........",
+    ".......................KBBBBBBBBK.......",
+    ".......................KBBBBBKKBBK......",
+    "..KK..................KDDBBBBWEBBBKKK...",
+    ".KBK.................KDDDDBBBEEBBBBBBKK.",
+    ".KBK.KKKKKKKKKKKKKKKKDDDDDDBBBBBBLLLLNNK",
+    "..KBKBBBBBBBBBBBBBBBBDDDDDDKBBBLLLLLLNK.",
+    "...KBBBBBBBBBBBBBBBBBCDDDDDKKLLLLLLKKK..",
+    "...KBBBBBBBBBBBBBBBBBCKDDDK..KKKKKK.....",
+    "...KBBBBBBBBBBBBBBBBBBCKDK..............",
+    "...KBBBBBLLLLLLLLLLLLBBBK...............",
+    "....KBBKKKKKKKKKKKKKKBBK................",   // legs: rows 12-15,
+    "....KBBK............KBBK................",   // replaced per frame
+    "...KBBBK...........KBBBK................",
+    "...KKKKK...........KKKKK................",
+};
+#define DOG_ROWS  ((int)(sizeof(DOG) / sizeof(DOG[0])))
+#define DOG_LINES (DOG_ROWS / 2)
+
+// The tail (rows 4-7, columns 0-4) and the legs (rows 12-15) change per frame.
+static const char* const DOG_TAIL[2][4] = {
+    { "..KK.", ".KBK.", ".KBK.", "..KBK" },   // up
+    { ".....", "KKK..", "KBBK.", ".KKBK" },   // wagging
+};
+static const char* const DOG_LEGS[3][4] = {
+    {   "....KBBKKKKKKKKKKKKKKBBK................",   // standing
+        "....KBBK............KBBK................",
+        "...KBBBK...........KBBBK................",
+        "...KKKKK...........KKKKK................" },
+    {   "....KBBKKKKKKKKKKKKKKBBK................",   // stride
+        "...KBBK..............KBBK...............",
+        "..KBBBK...............KBBBK.............",
+        "..KKKKK...............KKKKK............." },
+    {   "....KBBKKKKKKKKKKKKKKBBK................",   // legs crossing
+        ".....KBBK..........KBBK.................",
+        "....KBBBK.........KBBBK.................",
+        "....KKKKK.........KKKKK................." },
 };
 
 static bool dog_rgb(char c, int* r, int* g, int* b) {
@@ -124,37 +163,16 @@ static bool dog_rgb(char c, int* r, int* g, int* b) {
     }
 }
 
-// Walk cycle: the tail (rows 4-7, columns 0-4) and the legs (rows 11-14)
-// are swapped in over DOG for each frame.
-static const char* const DOG_TAIL[2][4] = {
-    { "..KK.", ".KBK.", ".KBK.", "..KBK" },   // up
-    { ".....", "KKK..", "KBBK.", ".KKBK" },   // wagging
-};
-static const char* const DOG_LEGS[3][4] = {
-    {   "....KBBKKKKKKKKKKKKKKBBK............",   // standing
-        "....KBBK............KBBK............",
-        "...KBBBK...........KBBBK............",
-        "...KKKKK...........KKKKK............" },
-    {   "....KBBKKKKKKKKKKKKKKBBK............",   // stride
-        "...KBBK..............KBBK...........",
-        "..KBBBK...............KBBBK.........",
-        "..KKKKK...............KKKKK........." },
-    {   "....KBBKKKKKKKKKKKKKKBBK............",   // legs crossing
-        ".....KBBK..........KBBK.............",
-        "....KBBBK.........KBBBK.............",
-        "....KKKKK.........KKKKK............." },
-};
-#define DOG_ROWS ((int)(sizeof(DOG) / sizeof(DOG[0])))
-
 static char dog_px(int y, int x, int tail, int legs) {
     if (y >= 4 && y <= 7 && x < 5) return DOG_TAIL[tail][y - 4][x];
-    if (y >= 11 && y <= 14)        return DOG_LEGS[legs][y - 11][x];
+    if (y >= 12)                   return DOG_LEGS[legs][y - 12][x];
     return DOG[y][x];
 }
 
-static void draw_dog_frame(int offset, int tail, int legs) {
+// Prints the dog's DOG_LINES lines, each ending with a newline. Caller holds g_out.
+static void draw_dog_frame(int tail, int legs) {
     for (int y = 0; y + 1 < DOG_ROWS; y += 2) {
-        printf("%*s", 2 + offset, "");
+        fputs("  ", stdout);
         for (int x = 0; DOG[y][x]; ++x) {
             int tr, tg, tb, br, bg, bb;
             bool top = dog_rgb(dog_px(y, x, tail, legs), &tr, &tg, &tb);
@@ -170,43 +188,74 @@ static void draw_dog_frame(int offset, int tail, int legs) {
         }
         putchar('\n');
     }
-    fflush(stdout);
 }
 
-// The dog trots a few columns to the right, then stops and wags its tail.
-// With --no-anim it is drawn once, standing still.
-#define DOG_WALK_STEPS  24
-#define DOG_WAG_STEPS   6
-#define DOG_FRAME_MS    90
-
-static void print_dog() {
-    if (!g_color) return;
-    UINT old_cp = GetConsoleOutputCP();
-    SetConsoleOutputCP(CP_UTF8);
-    const int lines = DOG_ROWS / 2;
-    if (g_anim) {
-        static const int CYCLE_LEGS[4] = { 0, 1, 0, 2 };
-        fputs("\x1b[?25l", stdout);   // hide the cursor while animating
-        int step = 0;
-        for (; step < DOG_WALK_STEPS; ++step) {
-            if (step) printf("\x1b[%dA", lines);
-            draw_dog_frame(step, step & 1, CYCLE_LEGS[step & 3]);
-            Sleep(DOG_FRAME_MS);
-        }
-        for (int i = 0; i < DOG_WAG_STEPS; ++i) {
-            printf("\x1b[%dA", lines);
-            draw_dog_frame(step, i & 1, 0);
-            Sleep(DOG_FRAME_MS * 2);
-        }
-        printf("\x1b[%dA", lines);
-        draw_dog_frame(step, 0, 0);
-        fputs("\x1b[?25h", stdout);
-    } else {
-        draw_dog_frame(0, 0, 0);
+// Redraws the dog in place: save the cursor, move up to the dog, draw, restore.
+// Skipped once the dog has scrolled out of the visible window.
+static void redraw_dog(int tail, int legs) {
+    EnterCriticalSection(&g_out);
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    int up = DOG_LINES + g_lines_below;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi) &&
+        csbi.dwCursorPosition.Y - csbi.srWindow.Top >= up) {
+        printf("\x1b" "7" "\x1b[%dA\r", up);
+        draw_dog_frame(tail, legs);
+        fputs("\x1b" "8", stdout);
+        fflush(stdout);
     }
-    putchar('\n');
+    LeaveCriticalSection(&g_out);
+}
+
+#define DOG_FRAME_MS 120
+
+static HANDLE        g_dog_thread = nullptr;
+static volatile LONG g_dog_stop   = 0;
+static UINT          g_old_cp     = 0;
+
+static DWORD WINAPI dog_thread(LPVOID) {
+    static const int CYCLE_LEGS[4] = { 0, 1, 0, 2 };
+    for (unsigned f = 1; !g_dog_stop; ++f) {
+        Sleep(DOG_FRAME_MS);
+        if (g_dog_stop) break;
+        redraw_dog(f & 1, CYCLE_LEGS[f & 3]);
+    }
+    return 0;
+}
+
+// Restores the cursor and the code page if the user closes with Ctrl+C.
+static BOOL WINAPI on_console_ctrl(DWORD) {
+    fputs("\x1b[?25h" COL_RESET, stdout);
     fflush(stdout);
-    SetConsoleOutputCP(old_cp);
+    if (g_old_cp) SetConsoleOutputCP(g_old_cp);
+    return FALSE;
+}
+
+static void start_dog() {
+    if (!g_color) return;
+    g_old_cp = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+    EnterCriticalSection(&g_out);
+    draw_dog_frame(0, 0);
+    putchar('\n');
+    g_lines_below = 1;
+    if (g_anim) fputs("\x1b[?25l", stdout);   // hide the cursor while animating
+    fflush(stdout);
+    LeaveCriticalSection(&g_out);
+    if (g_anim) g_dog_thread = CreateThread(nullptr, 0, dog_thread, nullptr, 0, nullptr);
+}
+
+static void stop_dog() {
+    if (g_dog_thread) {
+        InterlockedExchange(&g_dog_stop, 1);
+        WaitForSingleObject(g_dog_thread, INFINITE);
+        CloseHandle(g_dog_thread);
+        g_dog_thread = nullptr;
+        redraw_dog(0, 0);
+        fputs("\x1b[?25h", stdout);
+        fflush(stdout);
+    }
+    if (g_old_cp) { SetConsoleOutputCP(g_old_cp); g_old_cp = 0; }
 }
 
 // == process detection ========================================================
@@ -506,12 +555,18 @@ static void usage(const char* name) {
 #define CLOSE_DELAY_SEC 3
 
 static void countdown_before_exit() {
+    EnterCriticalSection(&g_out);
     printf("\n");
+    ++g_lines_below;
+    LeaveCriticalSection(&g_out);
     for (int s = CLOSE_DELAY_SEC; s > 0; --s) {
+        EnterCriticalSection(&g_out);
         printf("\rClosing in %d s... ", s);
         fflush(stdout);
+        LeaveCriticalSection(&g_out);
         Sleep(1000);
     }
+    stop_dog();
     printf("\n");
 }
 
@@ -543,7 +598,7 @@ static int run(int argc, wchar_t** argv) {
 
     if (g_color) printf(COL_BOLD COL_CYAN "\nBetterSlinky Injector v" VERSION COL_RESET "\n\n");
     else         printf("\nBetterSlinky Injector v" VERSION "\n\n");
-    print_dog();
+    start_dog();
 
     wchar_t dll_path[PATH_MAX_W] = {};
     if (!resolve_dll_path(dll_hint, dll_path, PATH_MAX_W)) {
@@ -574,6 +629,7 @@ static int run(int argc, wchar_t** argv) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    InitializeCriticalSection(&g_out);
     enable_vt_colors();
     int rc = run(argc, argv);
     countdown_before_exit();
