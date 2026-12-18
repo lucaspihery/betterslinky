@@ -18,6 +18,7 @@
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <string.h>
 #include <stdarg.h>
 
 #include "manual_map.h"
@@ -36,6 +37,7 @@
 #define COL_GREEN   "\x1b[32m"
 #define COL_YELLOW  "\x1b[33m"
 #define COL_CYAN    "\x1b[36m"
+#define COL_ACCENT  "\x1b[38;2;205;120;55m"   // orange-brown, like the dachshund's coat
 #define COL_MAGENTA "\x1b[35m"
 
 static bool g_color = true;
@@ -73,7 +75,7 @@ void log_ok(const char* fmt, ...) {
     va_list va; va_start(va, fmt); log_line(stdout, COL_GREEN, "[+] ", fmt, va); va_end(va);
 }
 void log_info(const char* fmt, ...) {
-    va_list va; va_start(va, fmt); log_line(stdout, COL_CYAN, "[*] ", fmt, va); va_end(va);
+    va_list va; va_start(va, fmt); log_line(stdout, COL_ACCENT, "[*] ", fmt, va); va_end(va);
 }
 void log_warn(const char* fmt, ...) {
     va_list va; va_start(va, fmt); log_line(stdout, COL_YELLOW, "[!] ", fmt, va); va_end(va);
@@ -89,7 +91,7 @@ static void spin(const char* msg) {
     if (!g_anim) return;
     static const char* F = "|/-\\";
     EnterCriticalSection(&g_out);
-    printf("\r%s%c%s %s... ", g_color ? COL_CYAN : "", F[g_spin_idx++ & 3], g_color ? COL_RESET : "", msg);
+    printf("\r%s%c%s %s... ", g_color ? COL_ACCENT : "", F[g_spin_idx++ & 3], g_color ? COL_RESET : "", msg);
     fflush(stdout);
     LeaveCriticalSection(&g_out);
 }
@@ -530,7 +532,7 @@ static bool inject(DWORD pid, const wchar_t* dll_path) {
 // == usage ====================================================================
 
 static void usage(const char* name) {
-    if (g_color) printf(COL_BOLD COL_CYAN "BetterSlinky Injector v" VERSION COL_RESET "\n\n");
+    if (g_color) printf(COL_BOLD COL_ACCENT "BetterSlinky Injector v" VERSION COL_RESET "\n\n");
     else         printf("BetterSlinky Injector v" VERSION "\n\n");
     printf("Usage: %s [options]\n\n", name);
     printf("  -p, --pid        <pid>   Inject into a specific PID\n");
@@ -596,8 +598,14 @@ static int run(int argc, wchar_t** argv) {
 
     if (do_list) { list_processes(); return 0; }
 
-    if (g_color) printf(COL_BOLD COL_CYAN "\nBetterSlinky Injector v" VERSION COL_RESET "\n\n");
-    else         printf("\nBetterSlinky Injector v" VERSION "\n\n");
+    // Title centred over the dog (2-column indent + 40 pixels wide).
+    {
+        static const char TITLE[] = "BetterSlinky v" VERSION;
+        const int width = 2 + (int)strlen(DOG[0]);
+        const int pad   = (width - (int)(sizeof(TITLE) - 1)) / 2;
+        printf("\n%*s%s%s%s\n\n", pad > 0 ? pad : 0, "",
+               g_color ? COL_BOLD COL_ACCENT : "", TITLE, g_color ? COL_RESET : "");
+    }
     start_dog();
 
     wchar_t dll_path[PATH_MAX_W] = {};
