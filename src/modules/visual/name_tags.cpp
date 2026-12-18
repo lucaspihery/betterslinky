@@ -324,7 +324,14 @@ int compare_nametags_by_dist(const void* a, const void* b) noexcept {
 int compare_enchant_entries(const void* a, const void* b) noexcept {
     const auto* ea = static_cast<const EnchantEntry*>(a);
     const auto* eb = static_cast<const EnchantEntry*>(b);
-    return kEnchantSortOrder[ea->id] - kEnchantSortOrder[eb->id];
+    // Protection (any kind) always comes first, so it is the top label and never cut off.
+    const bool pa = is_protection_enchant(ea->id);
+    const bool pb = is_protection_enchant(eb->id);
+    if (pa != pb) {
+        return pa ? -1 : 1;
+    }
+    const int32_t by_order = kEnchantSortOrder[ea->id] - kEnchantSortOrder[eb->id];
+    return by_order != 0 ? by_order : ea->id - eb->id;
 }
 
 // Matches sub_18005D5E0
