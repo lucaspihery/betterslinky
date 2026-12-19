@@ -4,8 +4,12 @@
 #
 #   irm https://github.com/lucaspihery/betterslinky/releases/latest/download/install.ps1 | iex
 #
-# Downloads libslinky.dll into memory and manually maps it into Minecraft —
-# no file is ever written to disk. The DLL is invisible to module-list scans.
+# Downloads libslinky.dll into memory, then asks which injection mode to use:
+#   [1] Manual map  - stealth, in-memory, no file written to disk; the DLL is
+#                     invisible to module-list scans (default).
+#   [2] Classic     - LoadLibraryW; writes a temporary .dll to disk and loads it
+#                     through the real Windows loader (DLL visible, no stealth).
+# Non-interactive override: set $env:BETTERSLINKY_MODE to 'manual' or 'classic'.
 #
 # Stealth features (inspired by GuidedHacking-Injector):
 #   - Random module-base shift within allocation
@@ -56,8 +60,21 @@ if ($dllBytes.Length -lt 64 -or $dllBytes[0] -ne 0x4D -or $dllBytes[1] -ne 0x5A)
 }
 Write-Ok "DLL ready ($($dllBytes.Length) bytes, in memory)"
 
-# -- 3. Reflective injection --------------------------------------------------
-Write-Step "Injecting (manual map, stealth mode)..."
+# -- 3. Choose injection mode -------------------------------------------------
+# Override non-interactively with:  $env:BETTERSLINKY_MODE = 'manual' | 'classic'
+$mode = $env:BETTERSLINKY_MODE
+if (-not $mode) {
+    Write-Host ""
+    Write-Host "  Injection mode:" -ForegroundColor DarkYellow
+    Write-Host "    [1] Manual map  - stealth, in-memory, nothing written to disk (default)"
+    Write-Host "    [2] Classic     - LoadLibraryW, writes a temporary .dll to disk"
+    try { $choice = Read-Host "  Choice [1/2]" } catch { $choice = '' }
+    if ($choice) { $choice = $choice.Trim() }
+    if ($choice -eq '2' -or $choice -eq 'classic') { $mode = 'classic' } else { $mode = 'manual' }
+}
+$mode = $mode.ToLower()
+
+# -- 4. Reflective injection --------------------------------------------------
 
 $injectorSrc = @'
 using System;
@@ -479,6 +496,56 @@ public static class ReflectiveInjector
         finally { CloseHandle(hProc); }
     }
 
+    // ── classic LoadLibraryW injection ───────────────────────────────────────
+    // Requires the DLL to exist on disk. The module ends up visible in the
+    // target's loaded-module list (no stealth), but goes through the real
+    // Windows loader, so TLS, imports and exception data are all handled by
+    // the OS. The caller passes a path to a DLL already written to disk.
+    public static string InjectClassic(string dllPath, int pid)
+    {
+        IntPtr hProc = OpenProcess(PROCESS_ALL, false, (uint)pid);
+        if (hProc == IntPtr.Zero) return "ERROR: OpenProcess failed (run as admin?)";
+        try
+        {
+            byte[] pathBytes = Encoding.Unicode.GetBytes(dllPath + "\0");
+            IntPtr remotePath = VirtualAllocEx(hProc, IntPtr.Zero,
+                                   (uint)pathBytes.Length, MEM_COMMIT_RESERVE, PAGE_RW);
+            if (remotePath == IntPtr.Zero) return "ERROR: VirtualAllocEx failed";
+
+            IntPtr wr;
+            if (!WriteProcessMemory(hProc, remotePath, pathBytes, (uint)pathBytes.Length, out wr))
+            {
+                VirtualFreeEx(hProc, remotePath, 0, MEM_RELEASE);
+                return "ERROR: WriteProcessMemory failed";
+            }
+
+            IntPtr pLoadLib = GetProcAddress(
+                GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
+            if (pLoadLib == IntPtr.Zero)
+            {
+                VirtualFreeEx(hProc, remotePath, 0, MEM_RELEASE);
+                return "ERROR: LoadLibraryW not found";
+            }
+
+            IntPtr tid;
+            IntPtr hThread = CreateRemoteThread(hProc, IntPtr.Zero, 0,
+                                                pLoadLib, remotePath, 0, out tid);
+            if (hThread == IntPtr.Zero)
+            {
+                VirtualFreeEx(hProc, remotePath, 0, MEM_RELEASE);
+                return "ERROR: CreateRemoteThread failed";
+            }
+
+            uint waitRes = WaitForSingleObject(hThread, 20000);
+            CloseHandle(hThread);
+            VirtualFreeEx(hProc, remotePath, 0, MEM_RELEASE);
+
+            if (waitRes != 0) return "WARN: timed out waiting for LoadLibraryW";
+            return "OK:loaded";
+        }
+        finally { CloseHandle(hProc); }
+    }
+
     // ── helpers ─────────────────────────────────────────────────────────────
     static uint   R32(byte[] b, int o) { return BitConverter.ToUInt32(b, o); }
     static string AsciiZ(byte[] b, int o)
@@ -500,10 +567,28 @@ public static class ReflectiveInjector
 
 Add-Type -TypeDefinition $injectorSrc
 
-$result = [ReflectiveInjector]::Inject($dllBytes, $proc.Id)
+if ($mode -eq 'classic') {
+    Write-Step "Injecting (classic LoadLibraryW)..."
+    $tempPath = Join-Path $env:TEMP ("libslinky_" + [guid]::NewGuid().ToString('N') + ".dll")
+    try {
+        [IO.File]::WriteAllBytes($tempPath, $dllBytes)
+    } catch {
+        Write-Err "Could not write temp DLL: $($_.Exception.Message)"
+        return
+    }
+    Write-Ok "DLL written to $tempPath"
+    $result = [ReflectiveInjector]::InjectClassic($tempPath, $proc.Id)
+} else {
+    Write-Step "Injecting (manual map, stealth mode)..."
+    $result = [ReflectiveInjector]::Inject($dllBytes, $proc.Id)
+}
 
 if ($result.StartsWith("OK:")) {
-    Write-Ok "Injected at $($result.Substring(3)) (stealth: header erased, pages locked, thread hidden)"
+    if ($mode -eq 'classic') {
+        Write-Ok "Injected via LoadLibraryW (DLL visible in module list; temp file stays while the game runs)"
+    } else {
+        Write-Ok "Injected at $($result.Substring(3)) (stealth: header erased, pages locked, thread hidden)"
+    }
 } elseif ($result.StartsWith("WARN:")) {
     Write-Err $result.Substring(5)
 } else {
