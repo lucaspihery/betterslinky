@@ -8,7 +8,14 @@ namespace slinky::events {
 
 namespace {
 
-thread_local uint32_t g_sort_event_index = 0;
+// NOTE: deliberately NOT thread_local. This only threads an event index into
+// the C-style qsort comparator below, and it is set and consumed synchronously
+// on a single thread inside ModuleManager::initialize(). Making it thread_local
+// emitted a PE TLS directory, which the stealth PowerShell manual-map loader
+// (installer/install.ps1) does not initialize — the DLL then read an
+// uninitialized TLS slot and corrupted the heap (crash 0xC0000374). A plain
+// global is both correct here and loadable by the simple loader.
+uint32_t g_sort_event_index = 0;
 
 int compare_module_priority(const void* lhs, const void* rhs) noexcept {
     const auto* mod_a = *static_cast<const Module* const*>(lhs);
